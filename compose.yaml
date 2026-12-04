@@ -1,0 +1,62 @@
+name: odmo
+x-env: &odmo-env
+  ODMO_DATABASE_URL: "postgres://odmo:${ODMO_DB_PASSWORD:?Configura ODMO_DB_PASSWORD}@postgres:5432/odmo"
+  ODMO_PORTAL_STATE_DIR: /var/lib/odmo/portal
+  ODMO_SEED_DEMO: "${ODMO_SEED_DEMO:-0}"
+x-runtime: &odmo-runtime
+  image: odmo-rust-local:lan
+  build: .
+  restart: unless-stopped
+  depends_on:
+    postgres:
+      condition: service_healthy
+  volumes:
+    - portal:/var/lib/odmo/portal
+services:
+  postgres:
+    image: postgres:16-bookworm
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: odmo
+      POSTGRES_USER: odmo
+      POSTGRES_PASSWORD: "${ODMO_DB_PASSWORD:?Configura ODMO_DB_PASSWORD}"
+    volumes:
+      - postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U odmo -d odmo"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+  cuentas:
+    <<: *odmo-runtime
+    command: ["odmo-account-service"]
+    environment:
+      <<: *odmo-env
+      ODMO_ACCOUNT_BIND: 0.0.0.0:7029
+      ODMO_CHARACTER_HOST: "${ODMO_LAN_IP:?Configura ODMO_LAN_IP}"
+      ODMO_CHARACTER_PORT: "7050"
+    ports:
+      - "${ODMO_LAN_IP:?Configura ODMO_LAN_IP}:7029:7029/tcp"
+  personajes:
+    <<: *odmo-runtime
+    command: ["odmo-character-service"]
+    environment:
+      <<: *odmo-env
+      ODMO_CHARACTER_BIND: 0.0.0.0:7050
+      ODMO_GAME_HOST: "${ODMO_LAN_IP:?Configura ODMO_LAN_IP}"
+      ODMO_GAME_PORT: "7607"
+    ports:
+      - "${ODMO_LAN_IP:?Configura ODMO_LAN_IP}:7050:7050/tcp"
+  juego:
+    <<: *odmo-runtime
+    command: ["odmo-game-service"]
+    environment:
+      <<: *odmo-env
+      ODMO_GAME_BIND: 0.0.0.0:7607
+      ODMO_GAME_ADDRESS: "${ODMO_LAN_IP:?Configura ODMO_LAN_IP}"
+      ODMO_GAME_PORT: "7607"
+    ports:
+      - "${ODMO_LAN_IP:?Configura ODMO_LAN_IP}:7607:7607/tcp"
+volumes:
+  postgres:
+  portal:

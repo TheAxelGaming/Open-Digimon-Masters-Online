@@ -1,0 +1,11 @@
+# ODMO Rust en Arcane: primera prueba por LAN
+1. Haz un fork de https://github.com/Tenshimaru/Open-Digimon-Masters-Online en GitHub. Coloca estos archivos en la raíz de tu copia, al lado de Cargo.toml y .sqlx. No sustituyas esos archivos originales.
+2. En Arcane añade el repositorio a Git Sync, selecciona tu rama y la ruta compose.yaml. Activa Sync Files para traer también el Dockerfile, Cargo.toml, .sqlx, crates, services y data. Mantén el despliegue bajo tu control durante la prueba.
+3. En las variables del proyecto en Arcane, define ODMO_LAN_IP con la IPv4 privada real del equipo que ejecuta Docker (no necesariamente la de Proxmox). Define ODMO_DB_PASSWORD con una clave aleatoria de 48 caracteres hexadecimales, que puedes generar con openssl rand -hex 24. No hagas commit de .env. Si cambias esta variable más adelante, PostgreSQL no cambia automáticamente la contraseña de un volumen ya inicializado.
+4. Abre Projects → odmo → Build & Deploy. Comprueba en Logs que PostgreSQL esté listo y que los tres servicios escuchen. Esta plantilla se comprobó estáticamente, no se compiló ni desplegó aquí.
+5. Para una prueba con datos de demostración, usa una instancia desechable y aislada de la LAN general (o restringida al PC de pruebas), configura ODMO_SEED_DEMO=1 antes de arrancar y usa la cuenta de demostración de la revisión concreta. No habilites estas cuentas en un servidor público. Desactivar la variable no borra cuentas que ya se hayan creado.
+6. Si tu cliente admite configurar el servidor, usa la IP privada del host Docker y el puerto de cuentas 7029. Verifica inicio de sesión, selección de personaje, entrada en mapa y un cambio de mapa que implique transferencia. Los destinos de cuentas, personajes y juego deben ser siempre esa IP de LAN. Sin redirecciones en el router y sin publicar PostgreSQL.
+7. Si algo falla, revisa los Logs y conserva la revisión de Git usada. Para un error de conexión, confirma el destino que usa realmente el .exe, las reglas de red de Proxmox/Docker y que no haya otro servicio usando esos puertos. No publiques registros que contengan credenciales.
+
+Documentación: https://getarcane.app/docs/docker/git-sync
+Servidor: https://github.com/Tenshimaru/Open-Digimon-Masters-Online
