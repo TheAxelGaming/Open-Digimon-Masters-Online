@@ -1,0 +1,6 @@
+.git
+target
+.env
+.env.*
+.odmo-data
+.odmo-portal
