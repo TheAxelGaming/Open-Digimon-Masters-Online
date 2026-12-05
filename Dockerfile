@@ -12,4 +12,5 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 WORKDIR /opt/odmo
 COPY --from=build /src/target/release/odmo-account-service /src/target/release/odmo-character-service /src/target/release/odmo-game-service /usr/local/bin/
 COPY --from=build /src/data/server-assets ./data/server-assets
+RUN mkdir -p /src/crates/odmo-persistence && ln -s /opt/odmo/data /src/data
 USER 10001:10001
