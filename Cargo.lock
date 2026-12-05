@@ -985,6 +985,7 @@ dependencies = [
 name = "odmo-protocol"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "odmo-types",
  "proptest",
  "thiserror",
