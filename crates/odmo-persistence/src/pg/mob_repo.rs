@@ -51,6 +51,16 @@ fn row_to_mob(r: MobRow) -> anyhow::Result<MobSummary> {
     })
 }
 
+impl PgRepository {
+    pub async fn tick_map_mobs(&self) -> anyhow::Result<()> {
+        sqlx::query("SELECT tick_map_mobs()")
+            .execute(self.pool())
+            .await
+            .context("failed to tick map mobs")?;
+        Ok(())
+    }
+}
+
 #[async_trait::async_trait]
 impl MapMobRepository for PgRepository {
     async fn mobs_by_map(&self, map_id: i16, channel: u8) -> anyhow::Result<Vec<MobSummary>> {

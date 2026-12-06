@@ -11423,7 +11423,7 @@ impl GameApplication {
         Ok(responses)
     }
 
-    async fn reconcile_mob_visibility(&self, session: &mut GameSession) -> anyhow::Result<Vec<Vec<u8>>> {
+    pub async fn reconcile_mob_visibility(&self, session: &mut GameSession) -> anyhow::Result<Vec<Vec<u8>>> {
         let Some(character_id) = session.character_id else {
             return Ok(Vec::new());
         };
@@ -11458,7 +11458,11 @@ impl GameApplication {
                 continue;
             }
 
-            if !session.viewed_mobs.contains_key(&mob.id) {
+            if let Some(previous) = session.viewed_mobs.get(&mob.id) {
+                if (previous.x, previous.y) != (mob.x, mob.y) {
+                    responses.push(odmo_protocol::game::encode_mob_walk(&mob));
+                }
+            } else {
                 responses.push(LoadMobsPacket { mob: mob.clone() }.encode());
                 if !mob.active_debuffs.is_empty() {
                     responses.push(LoadMobBuffsPacket { mob: mob.clone() }.encode());

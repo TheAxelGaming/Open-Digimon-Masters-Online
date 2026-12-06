@@ -13562,6 +13562,19 @@ impl DigimonWalkPacket {
     }
 }
 
+/// A single monster walking to its authoritative position, in the v487 sync format.
+pub fn encode_mob_walk(mob: &MobSummary) -> Vec<u8> {
+    let mut writer = PacketWriter::new(game::MAP_ENTITY);
+    writer.write_u8(5);
+    writer.write_u16(1);
+    let handle = u32::from(entity_handle(mob.handler, mob.id)) & 0x3fff;
+    writer.write_u32((4 << 14) | handle);
+    writer.write_i32(mob.x);
+    writer.write_i32(mob.y);
+    writer.write_u8(0);
+    writer.finalize()
+}
+
 /// `SyncCondition` notice — opcode 1070: `{u4 handler; u4 condition}`. The condition is a bit
 /// set, and when the personal-shop bit (`4`) is up the frame carries one more modern text with
 /// that tamer's shop title. An empty title is legal: the client substitutes its own placeholder.
@@ -21467,6 +21480,28 @@ mod tests {
         .encode();
         let raw = PacketReader::from_frame(&packet).expect("frame should decode");
         assert_eq!(raw.packet_type, game::LOAD_BUFFS);
+    }
+
+    #[test]
+    fn mob_walk_packet_matches_v487_sync_layout() {
+        let frame = encode_mob_walk(&MobSummary {
+            handler: 1200,
+            x: 34342,
+            y: 30400,
+            ..MobSummary::default()
+        });
+        let message = PacketReader::from_frame(&frame).expect("frame should decode");
+        assert_eq!(message.packet_type, game::MAP_ENTITY);
+        assert_eq!(
+            message.payload,
+            [
+                5, 1, 0, // Walk, one entity
+                0xb0, 0x04, 0x01, 0, // Monster class and handler 1200
+                0x26, 0x86, 0, 0, // x
+                0xc0, 0x76, 0, 0, // y
+                0, // End
+            ],
+        );
     }
 
     #[test]

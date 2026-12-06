@@ -124,6 +124,19 @@ async fn main() -> anyhow::Result<()> {
         .with_broadcast(broadcast.clone())
         .with_game_server(game_server_address, game_server_port);
 
+    let mob_task = backend.pg_repository().map(|pg| {
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                if let Err(error) = pg.tick_map_mobs().await {
+                    warn!("world mob update failed: {error:#}");
+                }
+            }
+        })
+    });
+
     let maintenance_task = backend.pg_repository().map(|pg| {
         let interval_secs = std::env::var("ODMO_PG_RETENTION_INTERVAL_SECS")
             .ok()
@@ -209,6 +222,9 @@ async fn main() -> anyhow::Result<()> {
         }
     }
 
+    if let Some(handle) = mob_task {
+        handle.abort();
+    }
     if let Some(handle) = maintenance_task {
         handle.abort();
     }
@@ -266,6 +282,8 @@ async fn run_client(
 
     let mut session_error: Option<anyhow::Error> = None;
     let mut broadcast_rx: Option<mpsc::Receiver<Vec<u8>>> = None;
+    let mut mob_sync = tokio::time::interval(Duration::from_secs(2));
+    mob_sync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reader = FrameReader::default();
 
     loop {
@@ -280,6 +298,13 @@ async fn run_client(
                             None
                         }
                     }
+                }
+                _ = mob_sync.tick() => {
+                    let responses = app.reconcile_mob_visibility(session).await?;
+                    for response in responses {
+                        socket.write_all(&ensure_modern_frame(&response)).await?;
+                    }
+                    continue;
                 }
                 Some(broadcast_data) = rx.recv() => {
                     let modern_data = ensure_modern_frame(&broadcast_data);
