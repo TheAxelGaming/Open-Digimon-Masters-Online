@@ -82,6 +82,23 @@ impl MapMobRepository for PgRepository {
     
     }
 
+    async fn reset_disengaged_mob(&self, mob: &MobSummary) -> anyhow::Result<bool> {
+        let id = i64::try_from(mob.id).context("mob id is outside PostgreSQL bigint range")?;
+        let reset = sqlx::query(
+            "UPDATE map_mobs
+             SET previous_x = x, previous_y = y, x = COALESCE(spawn_x, x),
+                 y = COALESCE(spawn_y, y), current_hp = max_hp, current_ds = max_ds,
+                 active_debuffs = '[]'::jsonb
+             WHERE id = $1 AND alive AND current_hp > 0 AND current_hp = $2",
+        )
+        .bind(id)
+        .bind(mob.current_hp)
+        .execute(self.pool())
+        .await
+        .context("failed to reset disengaged mob")?;
+        Ok(reset.rows_affected() != 0)
+    }
+
     async fn update_mob_hp(
         &self,
         map_id: i16,

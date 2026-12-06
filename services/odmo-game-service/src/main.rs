@@ -300,7 +300,8 @@ async fn run_client(
                     }
                 }
                 _ = mob_sync.tick() => {
-                    let responses = app.reconcile_mob_visibility(session).await?;
+                    let mut responses = app.reconcile_mob_visibility(session).await?;
+                    responses.extend(app.tick_enemy_combat(session).await?);
                     for response in responses {
                         socket.write_all(&ensure_modern_frame(&response)).await?;
                     }

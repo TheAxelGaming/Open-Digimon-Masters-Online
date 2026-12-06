@@ -5,7 +5,7 @@ use std::{
         Arc, RwLock,
         atomic::{AtomicI16, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use thiserror::Error;
@@ -421,6 +421,11 @@ impl GameSession {
 pub trait MapMobRepository: Send + Sync {
     async fn mobs_by_map(&self, map_id: i16, channel: u8) -> anyhow::Result<Vec<odmo_types::MobSummary>>;
 
+    /// Restore a living mob after it disengages, provided it has not taken another hit.
+    async fn reset_disengaged_mob(&self, _mob: &odmo_types::MobSummary) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
     /// Persist the mob's current HP after a damage event. Default implementation is a
     /// no-op so backends that store transient mob state in memory don't need to override.
     async fn update_mob_hp(
@@ -680,8 +685,22 @@ impl<T> GameRepository for T where
 {
 }
 
+const ENEMY_HIT_DISTANCE: i64 = 750;
+const ENEMY_GIVE_UP_DISTANCE: i64 = 2_500;
+const ENEMY_HIT_INTERVAL: Duration = Duration::from_secs(2);
+const ENEMY_GIVE_UP_DELAY: Duration = Duration::from_secs(8);
+
+#[derive(Clone, Copy)]
+struct EnemyEngagement {
+    character_id: u64,
+    partner_handler: u32,
+    next_hit_at: Instant,
+    give_up_at: Instant,
+}
+
 #[derive(Clone)]
 pub struct GameApplication {
+    enemy_engagements: Arc<RwLock<HashMap<u64, EnemyEngagement>>>,
     portal_bridge: PortalBridge,
     repository: Arc<dyn GameRepository>,
     map_departure: Arc<dyn crate::map_departure::MapDeparture>,
@@ -746,6 +765,7 @@ impl GameApplication {
             repository,
             map_departure,
             broadcast: None,
+            enemy_engagements: Arc::new(RwLock::new(HashMap::new())),
             party_runtime: Arc::new(RwLock::new(PartyRuntimeState::default())),
             guild_runtime: Arc::new(RwLock::new(guild_runtime)),
             trade_runtime: Arc::new(RwLock::new(TradeRuntimeState::default())),
@@ -6583,6 +6603,8 @@ impl GameApplication {
                 .map_err(|error| GameFlowError::PortalBridge(error.to_string()))?;
         }
 
+        self.enemy_engagements.write().expect("enemy engagement lock")
+            .retain(|_, engagement| engagement.character_id != character_id);
         self.broadcast_party_member_disconnected(character_id).await;
 
         if let Some(broadcast) = &self.broadcast {
@@ -7037,8 +7059,23 @@ impl GameApplication {
 
         if lethal {
             session.viewed_mobs.remove(&mob.id);
-        } else if let Some(viewed) = session.viewed_mobs.get_mut(&mob.id) {
-            viewed.current_hp = new_hp;
+            self.enemy_engagements.write().expect("enemy engagement lock").remove(&mob.id);
+        } else {
+            if let Some(viewed) = session.viewed_mobs.get_mut(&mob.id) {
+                viewed.current_hp = new_hp;
+            }
+            if session.registered_map_presence && character.partner_handler != 0
+                && character.partner_current_hp > 0 && character.current_hp > 0
+            {
+                let now = Instant::now();
+                self.enemy_engagements.write().expect("enemy engagement lock")
+                    .entry(mob.id).or_insert(EnemyEngagement {
+                        character_id: character.id,
+                        partner_handler: character.partner_handler,
+                        next_hit_at: now + ENEMY_HIT_INTERVAL,
+                        give_up_at: now + ENEMY_GIVE_UP_DELAY,
+                    });
+            }
         }
 
         let mut session_packets: Vec<Vec<u8>> = Vec::new();
@@ -7295,6 +7332,105 @@ impl GameApplication {
         }
 
         Ok(session_packets)
+    }
+
+    /// Run the retaliation owned by this session independently of player input.
+    pub async fn tick_enemy_combat(
+        &self,
+        session: &GameSession,
+    ) -> Result<Vec<Vec<u8>>, GameFlowError> {
+        self.tick_enemy_combat_at(session, Instant::now()).await
+    }
+
+    async fn tick_enemy_combat_at(
+        &self,
+        session: &GameSession,
+        now: Instant,
+    ) -> Result<Vec<Vec<u8>>, GameFlowError> {
+        let Some(character_id) = session.character_id.filter(|_| session.registered_map_presence)
+        else {
+            return Ok(Vec::new());
+        };
+        let engagements: Vec<_> = self.enemy_engagements.read().expect("enemy engagement lock")
+            .iter()
+            .filter(|(_, engagement)| engagement.character_id == character_id)
+            .map(|(&id, &engagement)| (id, engagement))
+            .collect();
+        if engagements.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut character = self.repository.character_by_id(character_id).await
+            .map_err(|error| GameFlowError::Storage(error.to_string()))?
+            .ok_or(GameFlowError::CharacterNotFound(character_id))?;
+        let mobs = self.repository.mobs_by_map(character.map_id, character.channel).await
+            .map_err(|error| GameFlowError::Storage(error.to_string()))?;
+        let mut packets = Vec::new();
+
+        for (id, engagement) in engagements {
+            let Some(mob) = mobs.iter().find(|mob| mob.id == id && mob.current_hp > 0) else {
+                self.enemy_engagements.write().expect("enemy engagement lock").remove(&id);
+                continue;
+            };
+            let distance = map_distance(mob.x, mob.y, character.partner_x, character.partner_y);
+            if character.partner_current_hp <= 0 || character.current_hp <= 0
+                || character.partner_handler != engagement.partner_handler
+                || distance > ENEMY_GIVE_UP_DISTANCE
+                || (distance > ENEMY_HIT_DISTANCE && now >= engagement.give_up_at)
+            {
+                self.enemy_engagements.write().expect("enemy engagement lock").remove(&id);
+                if self.repository.reset_disengaged_mob(mob).await
+                    .map_err(|error| GameFlowError::Storage(error.to_string()))?
+                {
+                    let rate = GameHpRatePacket { handler_id: mob.handler, rate: u8::MAX }.encode();
+                    if let Some(broadcast) = &self.broadcast {
+                        let _ = broadcast.send_to_visible(mob.map_id, mob.channel, character_id, &rate);
+                    }
+                    packets.push(rate);
+                }
+                continue;
+            }
+            if distance > ENEMY_HIT_DISTANCE || now < engagement.next_hit_at {
+                continue;
+            }
+            // Reserve the swing before awaiting persistence. One mob has one target.
+            {
+                let mut active = self.enemy_engagements.write().expect("enemy engagement lock");
+                let Some(current) = active.get_mut(&id) else { continue };
+                if current.character_id != character_id || now < current.next_hit_at {
+                    continue;
+                }
+                current.next_hit_at = now + ENEMY_HIT_INTERVAL;
+                current.give_up_at = now + ENEMY_GIVE_UP_DELAY;
+            }
+
+            let damage = (i32::from(mob.level.max(1)) * 3).min(character.partner_current_hp);
+            let hp = character.partner_current_hp.saturating_sub(damage).max(0);
+            let attacker_handler = (4 << 14) | (mob.handler & 0x3fff);
+            let target_handler = character.partner_handler;
+            self.repository.update_partner_resources(character_id, hp, character.partner_current_ds)
+                .await.map_err(|error| GameFlowError::Storage(error.to_string()))?;
+            character.partner_current_hp = hp;
+
+            let packet = if hp == 0 {
+                self.enemy_engagements.write().expect("enemy engagement lock").remove(&id);
+                KillOnHitPacket { attacker_handler, target_handler, final_damage: damage, hit_type: HitType::Normal }.encode()
+            } else {
+                HitPacket {
+                    attacker_handler,
+                    target_handler,
+                    final_damage: damage,
+                    hp_before_hit: i64::from(character.partner_hp),
+                    hp_after_hit: i64::from(hp),
+                    hit_type: HitType::Normal,
+                }.encode()
+            };
+            if let Some(broadcast) = &self.broadcast {
+                let _ = broadcast.send_to_visible(character.map_id, character.channel, character_id, &packet);
+            }
+            packets.push(packet);
+        }
+        Ok(packets)
     }
 
     // ----- Tamer state slice ---------------------------------------------------------
@@ -19069,6 +19205,61 @@ mod tests {
         );
         session
     }
+
+    #[tokio::test]
+    async fn surviving_enemy_retaliates_on_timer_and_gives_up_outside_leash() {
+        let (app, repo, _) = build_combat_app().await;
+        let partner_handler = {
+            let mut characters = repo.characters.write().expect("repo poisoned");
+            let character = characters.get_mut(&100).expect("test character");
+            character.partner_x = DEFAULT_START_X;
+            character.partner_y = DEFAULT_START_Y;
+            character.partner_current_hp = 25;
+            character.partner_handler
+        };
+        repo.mobs_by_map.write().expect("repo poisoned").insert(
+            (DEFAULT_START_MAP_ID, 0),
+            vec![MobSummary {
+                id: 400,
+                map_id: DEFAULT_START_MAP_ID,
+                channel: 0,
+                handler: 1200,
+                level: 6,
+                x: DEFAULT_START_X + 200,
+                y: DEFAULT_START_Y,
+                current_hp: 300,
+                max_hp: 300,
+                ..MobSummary::default()
+            }],
+        );
+        let mut session = GameSession::new(1);
+        session.character_id = Some(100);
+        session.registered_map_presence = true;
+
+        app.handle_request(&mut session, GameRequest::PartnerAttack {
+            attacker_handler: partner_handler,
+            target_handler: 1200,
+        }).await.expect("partner attacks");
+
+        let next_hit = app.enemy_engagements.read().unwrap()[&400].next_hit_at;
+        assert!(app.tick_enemy_combat_at(&session, next_hit - Duration::from_millis(1))
+            .await.unwrap().is_empty());
+        let packets = app.tick_enemy_combat_at(&session, next_hit).await.unwrap();
+        assert_eq!(packets.len(), 1);
+        let hit = PacketReader::from_frame(&packets[0]).expect("enemy attack frame");
+        assert_eq!(hit.packet_type, odmo_protocol::opcode::game::PARTNER_ATTACK_RESPONSE);
+        assert_eq!(u32::from_le_bytes(hit.payload[0..4].try_into().unwrap()), (4 << 14) | 1200);
+        assert_eq!(u32::from_le_bytes(hit.payload[4..8].try_into().unwrap()), partner_handler);
+        assert_eq!(repo.character_by_id(100).await.unwrap().unwrap().partner_current_hp, 7);
+        assert!(app.tick_enemy_combat_at(&session, next_hit).await.unwrap().is_empty());
+
+        repo.characters.write().unwrap().get_mut(&100).unwrap().partner_x += 3_000;
+        assert!(app.tick_enemy_combat_at(&session, next_hit + ENEMY_HIT_INTERVAL)
+            .await.unwrap().is_empty());
+        assert!(!app.enemy_engagements.read().unwrap().contains_key(&400));
+        assert_eq!(repo.character_by_id(100).await.unwrap().unwrap().partner_current_hp, 7);
+    }
+
 
     #[tokio::test]
     async fn partner_attack_emits_hit_packet_when_target_survives() {
