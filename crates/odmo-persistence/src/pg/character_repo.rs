@@ -5,7 +5,7 @@ use odmo_application::map_departure::MapDeparture;
 use odmo_types::{
     Account, AccountId, ActiveBuffSnapshot, AttendanceStatus, CashShopHistoryEntry,
     ChannelAvailability, CharacterSummary, ConsignedShopListing, DEFAULT_START_MAP_ID,
-    DEFAULT_START_X, DEFAULT_START_Y, DailyRewardStatus, DigimonArchiveEntry,
+    DailyRewardStatus, DigimonArchiveEntry,
     DigiviceItemSnapshot, DigiviceSnapshot, EncyclopediaSnapshot, FriendListEntry, GuildSnapshot,
     HatchState, InventorySnapshot, ItemRecord, PartnerSlotSnapshot, QuestProgressSnapshot,
     RelationEntry, SealListSnapshot, SeasonPassState, UnionHackSlotRow, UserSettingEntry,
@@ -742,6 +742,10 @@ impl CharacterRepository for PgRepository {
         let account_id_i64 = u64_to_i64(account_id, "characters.account_id")?;
         let slot_i16 = i16::from(slot);
 
+        // Yokohama Park, near tutorial NPC Miki (91201).
+        const PARK_START_X: i32 = 11_200;
+        const PARK_START_Y: i32 = 20_500;
+
         let default_char = CharacterSummary::default();
         let default_inv = serde_json::to_value(&default_char.inventory)?;
         let default_warehouse = serde_json::to_value(&default_char.warehouse)?;
@@ -813,8 +817,8 @@ impl CharacterRepository for PgRepository {
                 slot_i16,
                 &tamer_name,
                 tamer_model,
-                DEFAULT_START_X,
-                DEFAULT_START_Y,
+                PARK_START_X,
+                PARK_START_Y,
                 DEFAULT_START_MAP_ID,
                 &partner_name,
                 partner_model,
