@@ -132,24 +132,7 @@ impl AccountApplication {
                     return Err(AccountFlowError::Login(LoginResponse::IncorrectPassword));
                 }
 
-                session.account_id = Some(account.id);
-                session.secondary_verified = false;
-
-                let screen = if account.secondary_password.is_some() {
-                    SecondaryPasswordScreen::RequestInput
-                } else {
-                    // No secondary password set: skip directly to server list
-                    session.secondary_verified = true;
-                    SecondaryPasswordScreen::Hide
-                };
-
-                let mut responses = vec![LoginRequestAnswerPacket::Success(screen).encode()];
-                if self.config.use_resource_hash
-                    && let Some(packet) = self.resources_hash_packet().await?
-                {
-                    responses.push(packet);
-                }
-                Ok(responses)
+                self.finish_login(session, account, false).await
             }
             AccountRequest::SecondaryPasswordRegister { password } => {
                 let account_id = self.require_authenticated(session)?;
@@ -283,6 +266,44 @@ impl AccountApplication {
             return Err(AccountFlowError::SecondaryPasswordRequired);
         }
         Ok(account_id)
+    }
+
+    pub async fn login_with_discord(
+        &self,
+        session: &mut AccountSession,
+        account_id: AccountId,
+    ) -> Result<Vec<Vec<u8>>, AccountFlowError> {
+        let account = self.account_by_id(account_id).await?;
+        if let Some(suspension) = account.suspension.clone() {
+            return Err(AccountFlowError::Suspended(suspension));
+        }
+        self.finish_login(session, account, true).await
+    }
+
+    async fn finish_login(
+        &self,
+        session: &mut AccountSession,
+        account: Account,
+        discord_verified: bool,
+    ) -> Result<Vec<Vec<u8>>, AccountFlowError> {
+        session.account_id = Some(account.id);
+        session.secondary_verified = false;
+
+        let screen = if !discord_verified && account.secondary_password.is_some() {
+            SecondaryPasswordScreen::RequestInput
+        } else {
+            // Discord authorization or an account without a secondary password.
+            session.secondary_verified = true;
+            SecondaryPasswordScreen::Hide
+        };
+
+        let mut responses = vec![LoginRequestAnswerPacket::Success(screen).encode()];
+        if self.config.use_resource_hash
+            && let Some(packet) = self.resources_hash_packet().await?
+        {
+            responses.push(packet);
+        }
+        Ok(responses)
     }
 
     async fn account_by_id(&self, account_id: AccountId) -> Result<Account, AccountFlowError> {

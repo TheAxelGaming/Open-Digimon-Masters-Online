@@ -19,6 +19,7 @@ struct Config {
     evolution_json: Option<PathBuf>,
     item_csv: Option<PathBuf>,
     digimon_pack_source: Option<DigimonPackSource>,
+    extracted_pack_dir: Option<PathBuf>,
     item_str_xml: Option<PathBuf>,
     cooltime_xml: Option<PathBuf>,
     output_dir: PathBuf,
@@ -189,11 +190,24 @@ struct PackFileFingerprint {
     sha256: String,
 }
 
+#[derive(Debug, Deserialize)]
+struct ExtractedPackManifest {
+    inputs: HashMap<String, String>,
+    files: Vec<ExtractedPackFile>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtractedPackFile {
+    path: String,
+    sha256: String,
+}
+
 fn parse_args() -> Result<Config> {
     let mut evolution_json = None;
     let mut item_csv = None;
     let mut modern_pack_dir = None;
     let mut pack_toolkit_dir = None;
+    let mut extracted_pack_dir = None;
     let mut item_str_xml = None;
     let mut cooltime_xml = None;
     let mut allow_noncanonical_reverse_inputs = false;
@@ -212,6 +226,9 @@ fn parse_args() -> Result<Config> {
             }
             "--pack-toolkit-dir" => {
                 pack_toolkit_dir = Some(PathBuf::from(expect_value(&mut args, &arg)?))
+            }
+            "--extracted-pack03-dir" => {
+                extracted_pack_dir = Some(PathBuf::from(expect_value(&mut args, &arg)?))
             }
             "--item-str-xml" => item_str_xml = Some(PathBuf::from(expect_value(&mut args, &arg)?)),
             "--cooltime-xml" => cooltime_xml = Some(PathBuf::from(expect_value(&mut args, &arg)?)),
@@ -235,9 +252,17 @@ fn parse_args() -> Result<Config> {
         _ => bail!("--modern-pack-dir and --pack-toolkit-dir must be provided together"),
     };
 
-    if evolution_json.is_none() && item_csv.is_none() && digimon_pack_source.is_none() {
+    if extracted_pack_dir.is_some() && digimon_pack_source.is_some() {
+        bail!("choose either --extracted-pack03-dir or --modern-pack-dir");
+    }
+
+    if evolution_json.is_none()
+        && item_csv.is_none()
+        && digimon_pack_source.is_none()
+        && extracted_pack_dir.is_none()
+    {
         bail!(
-            "provide at least one data source: --evolution-json, --item-csv, or (--modern-pack-dir + --pack-toolkit-dir)"
+            "provide a data source: --evolution-json, --item-csv, --extracted-pack03-dir, or (--modern-pack-dir + --pack-toolkit-dir)"
         );
     }
 
@@ -253,6 +278,7 @@ fn parse_args() -> Result<Config> {
         evolution_json,
         item_csv,
         digimon_pack_source,
+        extracted_pack_dir,
         item_str_xml,
         cooltime_xml,
         output_dir,
@@ -274,6 +300,7 @@ fn print_help() {
           --item-csv <PATH>          exported ItemData CSV for item rules (non-canonical reverse helper)\n\
           --modern-pack-dir <DIR>    current modern client Data pack directory\n\
           --pack-toolkit-dir <DIR>   DmoPackToolkit workspace used to derive DigimonListData\n\
+          --extracted-pack03-dir <DIR>  decoded Pack03 with inventario.json for Digimon metadata\n\
          Optional helpers:\n\
           --item-str-xml <PATH>\n\
           --cooltime-xml <PATH>\n\
@@ -829,10 +856,22 @@ fn parse_item_assets_payload(
     Ok(assets)
 }
 
-fn parse_digimon_assets_payload(path: &Path) -> Result<Vec<DigimonAsset>> {
+fn parse_digimon_assets_payload(
+    path: &Path,
+    expected_sha256: Option<&str>,
+) -> Result<Vec<DigimonAsset>> {
     let bytes = load_table_payload_bytes(path)?;
+    if let Some(expected_sha256) = expected_sha256 {
+        let actual_sha256 = format!("{:x}", Sha256::digest(&bytes));
+        if actual_sha256 != expected_sha256 {
+            bail!("SHA-256 mismatch for '{}'", path.display());
+        }
+    }
     let mut reader = CursorReader::new(&bytes);
     let count = reader.read_u32()? as usize;
+    if count > reader.remaining() / 4 {
+        bail!("invalid Digimon count in '{}'", path.display());
+    }
     let mut assets = Vec::with_capacity(count);
 
     for _ in 0..count {
@@ -904,7 +943,7 @@ fn load_digimon_assets_from_decoded_pack03(
     let digimon_bin =
         find_decoded_table_file(workspace, "data/bin/table/DigimonListData.payload.bin")?;
 
-    let assets = parse_digimon_assets_payload(&digimon_bin).with_context(|| {
+    let assets = parse_digimon_assets_payload(&digimon_bin, None).with_context(|| {
         format!(
             "failed to parse '{}' as the normalized DigimonListData payload; the current pack schema may have drifted and needs renewed reverse evidence before this catalog can be regenerated safely",
             digimon_bin.display()
@@ -942,6 +981,46 @@ fn load_digimon_assets_from_decoded_pack03(
         digimon_payload_sha256: sha256_file(&digimon_bin)?,
     };
 
+    Ok((assets, manifest))
+}
+
+fn load_digimon_assets_from_extracted_pack03(
+    directory: &Path,
+) -> Result<(Vec<DigimonAsset>, DigimonAssetSourceManifest)> {
+    const DIGIMON_PAYLOAD: &str = "data/bin/table/digimonlistdata.bin";
+    let inventory_path = directory.join("inventario.json");
+    let inventory: ExtractedPackManifest = serde_json::from_slice(
+        &fs::read(&inventory_path)
+            .with_context(|| format!("failed to read '{}'", inventory_path.display()))?,
+    )
+    .with_context(|| format!("failed to parse '{}'", inventory_path.display()))?;
+    let mut pack_files = Vec::new();
+    for name in ["Pack03.hf", "Pack03.pf"] {
+        let sha256 = inventory
+            .inputs
+            .get(name)
+            .filter(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()))
+            .with_context(|| format!("missing SHA-256 for {name} in extracted Pack03 inventory"))?;
+        pack_files.push(PackFileFingerprint {
+            name: name.to_string(),
+            sha256: sha256.to_owned(),
+        });
+    }
+    let payload = inventory
+        .files
+        .iter()
+        .find(|file| file.path == DIGIMON_PAYLOAD)
+        .context("DigimonListData is missing from extracted Pack03 inventory")?;
+    let assets =
+        parse_digimon_assets_payload(&directory.join(DIGIMON_PAYLOAD), Some(&payload.sha256))?;
+    let manifest = DigimonAssetSourceManifest {
+        source: "modern-pack03-extracted",
+        import_method: "read-digimonlistdata-with-verified-payload-sha256",
+        toolkit: "extraer-pack03-moderno.cjs",
+        pack_files,
+        digimon_payload_path: DIGIMON_PAYLOAD.to_string(),
+        digimon_payload_sha256: payload.sha256.clone(),
+    };
     Ok((assets, manifest))
 }
 
@@ -1157,12 +1236,13 @@ async fn main() -> Result<()> {
         },
     };
 
-    let digimon_assets = match &config.digimon_pack_source {
-        Some(_) => {
-            let workspace = decoded_pack03
-                .as_ref()
-                .context("decoded Pack03 workspace was not prepared")?;
-            let (assets, manifest) = load_digimon_assets_from_decoded_pack03(workspace)?;
+    let digimon_assets = match (&decoded_pack03, &config.extracted_pack_dir) {
+        (Some(workspace), _) => Some(load_digimon_assets_from_decoded_pack03(workspace)?),
+        (_, Some(directory)) => Some(load_digimon_assets_from_extracted_pack03(directory)?),
+        _ => None,
+    };
+    let digimon_assets = match digimon_assets {
+        Some((assets, manifest)) => {
             write_json(&digimon_out, &assets)?;
             write_json(&digimon_manifest_out, &manifest)?;
             Some(assets)

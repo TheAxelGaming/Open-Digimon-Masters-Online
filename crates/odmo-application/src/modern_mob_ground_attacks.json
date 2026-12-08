@@ -1,0 +1,10 @@
+{
+  "51152": {
+    "map_id": 1703,
+    "id": 1066,
+    "radius": 600,
+    "warning_ms": 3000,
+    "cooldown_ms": 999999,
+    "max_damage": 88000
+  }
+}

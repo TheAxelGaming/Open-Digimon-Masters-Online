@@ -461,6 +461,8 @@ pub struct PartnerEvolutionSnapshot {
     pub skill_mastery: u8,
     pub skill_levels: Vec<u8>,
     pub max_skill_levels: Vec<u8>,
+    pub memory_skills: [u32; 2],
+    pub memory_ready_at: [u32; 2],
 }
 
 impl Default for PartnerEvolutionSnapshot {
@@ -473,6 +475,8 @@ impl Default for PartnerEvolutionSnapshot {
             skill_mastery: 0,
             skill_levels: vec![0; 5],
             max_skill_levels: vec![0; 5],
+            memory_skills: [0; 2],
+            memory_ready_at: [0; 2],
         }
     }
 }

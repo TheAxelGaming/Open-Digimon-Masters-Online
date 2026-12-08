@@ -1,4 +1,4 @@
-use anyhow::bail;
+use anyhow::{Context, bail};
 use odmo_application::character::{CharacterAccountRepository, CharacterRepository};
 use odmo_application::game::GameFlowError;
 use odmo_application::map_departure::MapDeparture;
@@ -759,15 +759,18 @@ impl CharacterRepository for PgRepository {
         default_digivice.normalize();
         let default_digivice_json = serde_json::to_value(&default_digivice)?;
         let default_quest_progress = serde_json::to_value(&default_char.quest_progress)?;
-        let default_partner_slots = serde_json::to_value(vec![PartnerSlotSnapshot {
+        let mut partner = PartnerSlotSnapshot {
             slot: 1,
             digimon_type: partner_model,
             model: partner_model,
             name: partner_name.clone(),
             ..PartnerSlotSnapshot::default()
-        }])?;
+        };
+        odmo_application::digimon_stats::initialize(&mut partner);
+        let default_partner_slots = serde_json::to_value(vec![partner.clone()])?;
 
         async move {
+            let mut tx = pool.begin().await?;
             let row = sqlx::query_as!(
                 CharacterDb,
                 "WITH alloc AS ( \
@@ -834,11 +837,22 @@ impl CharacterRepository for PgRepository {
                 &default_digivice_json,
                 &default_quest_progress,
             )
-            .fetch_one(&pool)
+            .fetch_one(&mut *tx)
             .await
             .map_err(|e| anyhow::anyhow!("create_character: {e}"))?;
 
-            row_to_character(row)
+            sqlx::query(
+                "UPDATE characters SET partner_hp = $2, partner_ds = $3,
+                     partner_current_hp = $2, partner_current_ds = $3 WHERE id = $1",
+            )
+            .bind(row.id)
+            .bind(partner.hp)
+            .bind(partner.ds)
+            .execute(&mut *tx)
+            .await?;
+            let character = row_to_character(row)?;
+            tx.commit().await?;
+            Ok(character)
         }.await
     }
 
@@ -1427,6 +1441,84 @@ impl CharacterRepository for PgRepository {
         }.await
     }
 
+    async fn commit_partner_evolution(
+        &self,
+        observed: &CharacterSummary,
+        next: &CharacterSummary,
+    ) -> anyhow::Result<Option<CharacterSummary>> {
+        let id = u64_to_i64(observed.id, "characters.id")?;
+        let mut tx = self.pool().begin().await?;
+        let current = lock_character_conn(&mut tx, id).await?;
+        let inventory_changed = next.inventory != observed.inventory;
+        if !odmo_application::character::same_evolution_state(&current, observed)
+            || (inventory_changed && current.inventory != observed.inventory) {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let active = next.partner_slots.iter().find(|partner| partner.slot == next.partner_current_slot)
+            .context("active partner slot missing during evolution")?;
+        let digivice = if next.digivice == observed.digivice {
+            None
+        } else {
+            let mut digivice = next.digivice.clone();
+            digivice.normalize();
+            Some(serde_json::to_value(digivice)?)
+        };
+        sqlx::query(
+            "UPDATE characters SET current_ds = $2, xgauge = $3,
+                 digivice = COALESCE($4, digivice), partner_current_type = $5,
+                 partner_hp = $6, partner_ds = $7, partner_current_hp = $8, partner_current_ds = $9,
+                 partner_slots = $10, inventory = COALESCE($11, inventory)
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(next.current_ds)
+        .bind(next.current_xgauge)
+        .bind(digivice)
+        .bind(active.digimon_type)
+        .bind(active.hp)
+        .bind(active.ds)
+        .bind(active.current_hp)
+        .bind(active.current_ds)
+        .bind(serde_json::to_value(&next.partner_slots)?)
+        .bind(if inventory_changed { Some(serde_json::to_value(&next.inventory)?) } else { None })
+        .execute(&mut *tx)
+        .await?;
+        let committed = fetch_character_by_id_conn(&mut tx, id).await?;
+        tx.commit().await?;
+        Ok(Some(committed))
+    }
+
+    async fn commit_quest_change_checked(
+        &self,
+        observed: &CharacterSummary,
+        progress: QuestProgressSnapshot,
+        inventory: Option<InventorySnapshot>,
+        require_same_location: bool,
+    ) -> anyhow::Result<bool> {
+        let id = u64_to_i64(observed.id, "characters.id")?;
+        let mut tx = self.pool().begin().await?;
+        let current = lock_character_conn(&mut tx, id).await?;
+        if !odmo_application::character::same_quest_state(&current, observed, require_same_location) {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        let bits = inventory.as_ref().map(|inventory| inventory.bits.max(0));
+        sqlx::query(
+            "UPDATE characters SET quest_progress = $2,
+                 inventory = COALESCE($3, inventory), bits = COALESCE($4, bits)
+             WHERE id = $1",
+        )
+        .bind(id)
+        .bind(serde_json::to_value(progress)?)
+        .bind(inventory.as_ref().map(serde_json::to_value).transpose()?)
+        .bind(bits)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
     async fn update_encyclopedia(
         &self,
         character_id: u64,
@@ -1934,7 +2026,8 @@ impl CharacterRepository for PgRepository {
         tamer_exp: i64,
         partner_level: u8,
         partner_exp: i64,
-    ) -> anyhow::Result<()> {
+        skill_award: odmo_application::skill_progression::SkillExperienceAward,
+    ) -> anyhow::Result<Option<odmo_application::skill_progression::SkillMasteryUpdate>> {
         let pool = self.pool().clone();
         let character_id_i64 = u64_to_i64(character_id, "characters.id")?;
         let t_lvl = tamer_level.max(1);
@@ -1952,14 +2045,15 @@ impl CharacterRepository for PgRepository {
             .await?;
 
             let Some(row) = row else {
-                return Ok(());
+                return Ok(None);
             };
             let current_slot = i16_to_u8(row.partner_current_slot, "characters.partner_current_slot")?;
             let mut slots: Vec<PartnerSlotSnapshot> =
                 decode_jsonb(row.partner_slots, "characters", "partner_slots", character_id_i64)?;
-            if let Some(active) = slots.iter_mut().find(|p| p.slot == current_slot) {
+            let progress = slots.iter_mut().find(|p| p.slot == current_slot).and_then(|active| {
                 active.level = p_lvl;
-            }
+                skill_award.apply(active)
+            });
             let slots_json = serde_json::to_value(&slots)?;
 
             sqlx::query!(
@@ -1978,7 +2072,7 @@ impl CharacterRepository for PgRepository {
             .await?;
 
             tx.commit().await?;
-            Ok(())
+            Ok(progress)
         }.await
     }
 

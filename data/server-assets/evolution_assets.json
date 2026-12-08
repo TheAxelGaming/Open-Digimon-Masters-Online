@@ -3854,7 +3854,7 @@
         "unlock_level": 41,
         "unlock_quest_id": 0,
         "unlock_item_section": 20445,
-        "unlock_item_section_amount": 6,
+        "unlock_item_section_amount": 1,
         "required_item": 0,
         "required_amount": 0,
         "required_ds": 1,
@@ -13187,6 +13187,14 @@
           {
             "target_type": 61062,
             "value": 4
+          },
+          {
+            "target_type": 77023,
+            "value": 8
+          },
+          {
+            "target_type": 77024,
+            "value": 9
           }
         ]
       },
@@ -13224,6 +13232,14 @@
             "value": 4
           },
           {
+            "target_type": 77023,
+            "value": 8
+          },
+          {
+            "target_type": 77024,
+            "value": 9
+          },
+          {
             "target_type": 31121,
             "value": 65537
           }
@@ -13259,6 +13275,14 @@
             "value": 4
           },
           {
+            "target_type": 77023,
+            "value": 8
+          },
+          {
+            "target_type": 77024,
+            "value": 9
+          },
+          {
             "target_type": 31121,
             "value": 65537
           }
@@ -13280,7 +13304,7 @@
         "required_intimacy": 0,
         "open_crest": 0,
         "evolution_tree": 0,
-        "icon_pos_x": 20,
+        "icon_pos_x": 160,
         "icon_pos_y": 240,
         "jogress_quest_check": 0,
         "jogress_chipset_type": 0,
@@ -13319,7 +13343,7 @@
         "required_intimacy": 0,
         "open_crest": 0,
         "evolution_tree": 0,
-        "icon_pos_x": 20,
+        "icon_pos_x": 160,
         "icon_pos_y": 315,
         "jogress_quest_check": 0,
         "jogress_chipset_type": 0,
@@ -13354,7 +13378,7 @@
         "required_intimacy": 0,
         "open_crest": 0,
         "evolution_tree": 0,
-        "icon_pos_x": 90,
+        "icon_pos_x": 230,
         "icon_pos_y": 315,
         "jogress_quest_check": 0,
         "jogress_chipset_type": 0,
@@ -13386,6 +13410,68 @@
         "open_crest": 0,
         "evolution_tree": 0,
         "icon_pos_x": 300,
+        "icon_pos_y": 240,
+        "jogress_quest_check": 0,
+        "jogress_chipset_type": 0,
+        "jogress_consumable_chipset_type": 0,
+        "jogress_chipset_amount": 0,
+        "jogress_period_chipset_type": 0,
+        "jogress_need_digimon_types": [],
+        "stages": [
+          {
+            "target_type": 31121,
+            "value": 65537
+          }
+        ]
+      },
+      {
+        "type_id": 77023,
+        "slot_level": 8,
+        "unlock_level": 70,
+        "unlock_quest_id": 0,
+        "unlock_item_section": 20536,
+        "unlock_item_section_amount": 1,
+        "required_item": 41002,
+        "required_amount": 8,
+        "required_ds": 1,
+        "enabled": 1,
+        "open_qualification": 0,
+        "use_item_hint": 8,
+        "required_intimacy": 0,
+        "open_crest": 0,
+        "evolution_tree": 0,
+        "icon_pos_x": 20,
+        "icon_pos_y": 240,
+        "jogress_quest_check": 0,
+        "jogress_chipset_type": 0,
+        "jogress_consumable_chipset_type": 0,
+        "jogress_chipset_amount": 0,
+        "jogress_period_chipset_type": 0,
+        "jogress_need_digimon_types": [],
+        "stages": [
+          {
+            "target_type": 31121,
+            "value": 65537
+          }
+        ]
+      },
+      {
+        "type_id": 77024,
+        "slot_level": 9,
+        "unlock_level": 70,
+        "unlock_quest_id": 0,
+        "unlock_item_section": 20537,
+        "unlock_item_section_amount": 1,
+        "required_item": 41002,
+        "required_amount": 8,
+        "required_ds": 1,
+        "enabled": 1,
+        "open_qualification": 0,
+        "use_item_hint": 9,
+        "required_intimacy": 0,
+        "open_crest": 0,
+        "evolution_tree": 0,
+        "icon_pos_x": 90,
         "icon_pos_y": 240,
         "jogress_quest_check": 0,
         "jogress_chipset_type": 0,
@@ -15133,6 +15219,10 @@
             "value": 7
           },
           {
+            "target_type": 77025,
+            "value": 9
+          },
+          {
             "target_type": 31146,
             "value": 65537
           }
@@ -15312,7 +15402,7 @@
         "slot_level": 8,
         "unlock_level": 70,
         "unlock_quest_id": 0,
-        "unlock_item_section": 15042,
+        "unlock_item_section": 15041,
         "unlock_item_section_amount": 1,
         "required_item": 0,
         "required_amount": 0,
@@ -15333,6 +15423,37 @@
         "jogress_need_digimon_types": [
           31145
         ],
+        "stages": [
+          {
+            "target_type": 31146,
+            "value": 65537
+          }
+        ]
+      },
+      {
+        "type_id": 77025,
+        "slot_level": 9,
+        "unlock_level": 25,
+        "unlock_quest_id": 0,
+        "unlock_item_section": 20538,
+        "unlock_item_section_amount": 1,
+        "required_item": 0,
+        "required_amount": 0,
+        "required_ds": 1,
+        "enabled": 1,
+        "open_qualification": 0,
+        "use_item_hint": 9,
+        "required_intimacy": 0,
+        "open_crest": 0,
+        "evolution_tree": 0,
+        "icon_pos_x": 90,
+        "icon_pos_y": 165,
+        "jogress_quest_check": 0,
+        "jogress_chipset_type": 0,
+        "jogress_consumable_chipset_type": 0,
+        "jogress_chipset_amount": 0,
+        "jogress_period_chipset_type": 0,
+        "jogress_need_digimon_types": [],
         "stages": [
           {
             "target_type": 31146,
@@ -15727,6 +15848,18 @@
         "jogress_need_digimon_types": [],
         "stages": [
           {
+            "target_type": 77026,
+            "value": 11
+          },
+          {
+            "target_type": 77027,
+            "value": 12
+          },
+          {
+            "target_type": 77028,
+            "value": 13
+          },
+          {
             "target_type": 75711,
             "value": 9
           },
@@ -15847,6 +15980,99 @@
         "evolution_tree": 0,
         "icon_pos_x": 300,
         "icon_pos_y": 240,
+        "jogress_quest_check": 0,
+        "jogress_chipset_type": 0,
+        "jogress_consumable_chipset_type": 0,
+        "jogress_chipset_amount": 0,
+        "jogress_period_chipset_type": 0,
+        "jogress_need_digimon_types": [],
+        "stages": [
+          {
+            "target_type": 32008,
+            "value": 65537
+          }
+        ]
+      },
+      {
+        "type_id": 77026,
+        "slot_level": 11,
+        "unlock_level": 35,
+        "unlock_quest_id": 0,
+        "unlock_item_section": 19311,
+        "unlock_item_section_amount": 1,
+        "required_item": 0,
+        "required_amount": 0,
+        "required_ds": 1,
+        "enabled": 1,
+        "open_qualification": 0,
+        "use_item_hint": 11,
+        "required_intimacy": 0,
+        "open_crest": 0,
+        "evolution_tree": 3,
+        "icon_pos_x": 230,
+        "icon_pos_y": 165,
+        "jogress_quest_check": 0,
+        "jogress_chipset_type": 0,
+        "jogress_consumable_chipset_type": 0,
+        "jogress_chipset_amount": 0,
+        "jogress_period_chipset_type": 0,
+        "jogress_need_digimon_types": [],
+        "stages": [
+          {
+            "target_type": 32008,
+            "value": 65537
+          }
+        ]
+      },
+      {
+        "type_id": 77027,
+        "slot_level": 12,
+        "unlock_level": 35,
+        "unlock_quest_id": 0,
+        "unlock_item_section": 19311,
+        "unlock_item_section_amount": 1,
+        "required_item": 0,
+        "required_amount": 0,
+        "required_ds": 1,
+        "enabled": 1,
+        "open_qualification": 0,
+        "use_item_hint": 12,
+        "required_intimacy": 0,
+        "open_crest": 0,
+        "evolution_tree": 3,
+        "icon_pos_x": 300,
+        "icon_pos_y": 165,
+        "jogress_quest_check": 0,
+        "jogress_chipset_type": 0,
+        "jogress_consumable_chipset_type": 0,
+        "jogress_chipset_amount": 0,
+        "jogress_period_chipset_type": 0,
+        "jogress_need_digimon_types": [],
+        "stages": [
+          {
+            "target_type": 32008,
+            "value": 65537
+          }
+        ]
+      },
+      {
+        "type_id": 77028,
+        "slot_level": 13,
+        "unlock_level": 35,
+        "unlock_quest_id": 0,
+        "unlock_item_section": 19311,
+        "unlock_item_section_amount": 1,
+        "required_item": 0,
+        "required_amount": 0,
+        "required_ds": 1,
+        "enabled": 1,
+        "open_qualification": 0,
+        "use_item_hint": 13,
+        "required_intimacy": 0,
+        "open_crest": 0,
+        "evolution_tree": 3,
+        "icon_pos_x": 370,
+        "icon_pos_y": 165,
         "jogress_quest_check": 0,
         "jogress_chipset_type": 0,
         "jogress_consumable_chipset_type": 0,
@@ -32036,6 +32262,37 @@
     ]
   },
   {
+    "base_type": 77030,
+    "lines": [
+      {
+        "type_id": 77030,
+        "slot_level": 1,
+        "unlock_level": 1,
+        "unlock_quest_id": 0,
+        "unlock_item_section": 0,
+        "unlock_item_section_amount": 0,
+        "required_item": 0,
+        "required_amount": 0,
+        "required_ds": 0,
+        "enabled": 1,
+        "open_qualification": 0,
+        "use_item_hint": 1,
+        "required_intimacy": 0,
+        "open_crest": 0,
+        "evolution_tree": 0,
+        "icon_pos_x": 20,
+        "icon_pos_y": 15,
+        "jogress_quest_check": 0,
+        "jogress_chipset_type": 0,
+        "jogress_consumable_chipset_type": 0,
+        "jogress_chipset_amount": 0,
+        "jogress_period_chipset_type": 0,
+        "jogress_need_digimon_types": [],
+        "stages": []
+      }
+    ]
+  },
+  {
     "base_type": 80003,
     "lines": [
       {
@@ -32084,8 +32341,8 @@
         "unlock_quest_id": 0,
         "unlock_item_section": 20535,
         "unlock_item_section_amount": 1,
-        "required_item": 0,
-        "required_amount": 0,
+        "required_item": 48064,
+        "required_amount": 8,
         "required_ds": 1,
         "enabled": 1,
         "open_qualification": 0,
@@ -32115,8 +32372,8 @@
         "unlock_quest_id": 0,
         "unlock_item_section": 20535,
         "unlock_item_section_amount": 1,
-        "required_item": 0,
-        "required_amount": 0,
+        "required_item": 48064,
+        "required_amount": 8,
         "required_ds": 1,
         "enabled": 1,
         "open_qualification": 0,
@@ -32146,8 +32403,8 @@
         "unlock_quest_id": 0,
         "unlock_item_section": 20535,
         "unlock_item_section_amount": 1,
-        "required_item": 0,
-        "required_amount": 0,
+        "required_item": 48064,
+        "required_amount": 8,
         "required_ds": 1,
         "enabled": 1,
         "open_qualification": 0,

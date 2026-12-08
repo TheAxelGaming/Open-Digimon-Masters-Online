@@ -26,6 +26,7 @@ use odmo_application::{
         RandomBoxRepository, UnionCombineRepository,
     },
     portal::PortalBridge,
+    quest_kills::{self, QuestKillUpdate},
 };
 use odmo_types::{
     AccessLevel, Account, AccountId, AccountSuspension, ChannelAvailability, CharacterSummary,
@@ -627,7 +628,7 @@ impl CharacterRepository for JsonRepository {
             .unwrap_or(0)
             + 1;
 
-        let character = CharacterSummary {
+        let mut character = CharacterSummary {
             id: next_id,
             account_id,
             slot,
@@ -648,6 +649,9 @@ impl CharacterRepository for JsonRepository {
             model: tamer_model,
             ..CharacterSummary::default()
         };
+        let mut partner = character.partner_slots[0].clone();
+        odmo_application::digimon_stats::initialize(&mut partner);
+        apply_partner_snapshot(&mut character, &partner);
 
         state
             .characters_by_account
@@ -1047,12 +1051,68 @@ impl CharacterRepository for JsonRepository {
 
     // ---- Extended persistence ---------------------------------------------
 
+    async fn commit_partner_evolution(
+        &self,
+        observed: &CharacterSummary,
+        next: &CharacterSummary,
+    ) -> anyhow::Result<Option<CharacterSummary>> {
+        let mut state = self.state.write().expect("repository poisoned");
+        let mut staged = state.clone();
+        let character = staged.characters_by_account.values_mut().flatten()
+            .find(|character| character.id == observed.id)
+            .ok_or_else(|| anyhow::anyhow!("character {} not found", observed.id))?;
+        let inventory_changed = next.inventory != observed.inventory;
+        if !odmo_application::character::same_evolution_state(character, observed)
+            || (inventory_changed && character.inventory != observed.inventory) {
+            return Ok(None);
+        }
+        let partner = next.partner_slots.iter().find(|partner| partner.slot == next.partner_current_slot)
+            .context("active partner slot missing during evolution")?;
+        character.partner_slots = next.partner_slots.clone();
+        character.current_ds = next.current_ds;
+        character.current_xgauge = next.current_xgauge;
+        character.digivice = next.digivice.clone();
+        if inventory_changed {
+            character.inventory = next.inventory.clone();
+        }
+        apply_partner_snapshot(character, partner);
+        let committed = character.clone();
+        self.persist_atomically(&staged)?;
+        *state = staged;
+        Ok(Some(committed))
+    }
+
     async fn update_quest_progress(
         &self,
         character_id: u64,
         progress: odmo_types::QuestProgressSnapshot,
     ) -> anyhow::Result<()> {
         self.mutate_character(character_id, |c| c.quest_progress = progress)
+    }
+
+    async fn commit_quest_change_checked(
+        &self,
+        observed: &CharacterSummary,
+        progress: odmo_types::QuestProgressSnapshot,
+        inventory: Option<odmo_types::InventorySnapshot>,
+        require_same_location: bool,
+    ) -> anyhow::Result<bool> {
+        let mut state = self.state.write().expect("repository poisoned");
+        let mut staged = state.clone();
+        let character = staged.characters_by_account.values_mut().flatten()
+            .find(|character| character.id == observed.id)
+            .ok_or_else(|| anyhow::anyhow!("character {} not found", observed.id))?;
+        if !odmo_application::character::same_quest_state(character, observed, require_same_location) {
+            return Ok(false);
+        }
+        character.quest_progress = progress;
+        if let Some(inventory) = inventory {
+            character.inventory_bits = inventory.bits.max(0);
+            character.inventory = inventory;
+        }
+        self.persist_atomically(&staged)?;
+        *state = staged;
+        Ok(true)
     }
 
     async fn update_encyclopedia(
@@ -1256,20 +1316,27 @@ impl CharacterRepository for JsonRepository {
         tamer_exp: i64,
         partner_level: u8,
         partner_exp: i64,
-    ) -> anyhow::Result<()> {
-        self.mutate_character(character_id, |c| {
-            c.level = tamer_level.max(1);
-            c.current_experience = tamer_exp.max(0);
-            c.partner_level = partner_level.max(1);
-            c.partner_current_experience = partner_exp.max(0);
-            if let Some(slot) = c
-                .partner_slots
-                .iter_mut()
-                .find(|p| p.slot == c.partner_current_slot)
-            {
-                slot.level = c.partner_level;
-            }
-        })
+        skill_award: odmo_application::skill_progression::SkillExperienceAward,
+    ) -> anyhow::Result<Option<odmo_application::skill_progression::SkillMasteryUpdate>> {
+        let mut state = self.state.write().expect("repository poisoned");
+        let mut staged = state.clone();
+        let Some(character) = staged.characters_by_account.values_mut().flatten()
+            .find(|character| character.id == character_id) else {
+            return Ok(None);
+        };
+        character.level = tamer_level.max(1);
+        character.current_experience = tamer_exp.max(0);
+        character.partner_level = partner_level.max(1);
+        character.partner_current_experience = partner_exp.max(0);
+        let progress = character.partner_slots.iter_mut()
+            .find(|partner| partner.slot == character.partner_current_slot)
+            .and_then(|partner| {
+                partner.level = character.partner_level;
+                skill_award.apply(partner)
+            });
+        self.persist_atomically(&staged)?;
+        *state = staged;
+        Ok(progress)
     }
 
     async fn union_hack_slots(&self, character_id: u64) -> anyhow::Result<Vec<UnionHackSlotRow>> {
@@ -1357,21 +1424,63 @@ impl MapMobRepository for JsonRepository {
             .unwrap_or_default())
     }
 
-    async fn update_mob_hp(
-        &self,
-        map_id: i16,
-        channel: u8,
-        handler: u32,
-        current_hp: i32,
-    ) -> anyhow::Result<()> {
+    async fn commit_enemy_ground_hit(
+        &self, mob: &MobSummary, character_id: u64, impact: odmo_application::game::EnemyGroundImpact,
+    ) -> anyhow::Result<Option<odmo_application::game::EnemyGroundHit>> {
         let mut state = self.state.write().expect("repository poisoned");
-        if let Some(mobs) = state.mobs_by_map.get_mut(&map_key(map_id, channel))
-            && let Some(mob) = mobs.iter_mut().find(|mob| mob.handler == handler)
-        {
-            mob.current_hp = current_hp.max(0);
-            self.persist(&state)?;
+        if !state.mobs_by_map.get(&map_key(mob.map_id, mob.channel)).is_some_and(|mobs| {
+            mobs.iter().any(|entry| entry.id == mob.id && entry.type_id == mob.type_id && entry.current_hp > 0)
+        }) {
+            return Ok(None);
         }
-        Ok(())
+        let mut staged = state.clone();
+        let Some(hit) = staged.characters_by_account.values_mut().flatten()
+            .find(|character| character.id == character_id)
+            .and_then(|character| impact.apply(mob, character))
+        else {
+            return Ok(None);
+        };
+        self.persist_atomically(&staged)?;
+        *state = staged;
+        Ok(Some(hit))
+    }
+
+    async fn commit_mob_hit_with_cast(
+        &self,
+        observed: &MobSummary,
+        current_hp: i32,
+        character_id: u64,
+        cost: Option<odmo_application::partner_skills::PartnerCastCost<'_>>,
+    ) -> anyhow::Result<Option<Vec<QuestKillUpdate>>> {
+        let mut state = self.state.write().expect("repository poisoned");
+        let mut staged = state.clone();
+        let Some(mob) = staged.mobs_by_map
+            .get_mut(&map_key(observed.map_id, observed.channel))
+            .and_then(|mobs| mobs.iter_mut().find(|mob| mob.id == observed.id))
+            .filter(|mob| mob.current_hp > 0 && mob.current_hp == observed.current_hp
+                && (cost.is_none() || (mob.x, mob.y) == (observed.x, observed.y)))
+        else {
+            return Ok(None);
+        };
+        mob.current_hp = current_hp.max(0);
+        let updates = if mob.current_hp == 0 || cost.is_some() {
+            let character = staged.characters_by_account.values_mut().flatten()
+                .find(|character| character.id == character_id)
+                .ok_or_else(|| anyhow::anyhow!("character {character_id} not found"))?;
+            if let Some(cost) = cost && !cost.apply(character, mob) {
+                return Ok(None);
+            }
+            if mob.current_hp == 0 {
+                quest_kills::credit(&mut character.quest_progress, mob.type_id)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+        self.persist_atomically(&staged)?;
+        *state = staged;
+        Ok(Some(updates))
     }
 }
 

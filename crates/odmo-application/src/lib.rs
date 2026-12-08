@@ -3,10 +3,16 @@ pub mod character;
 pub mod cycle15_notices;
 pub mod cycle16_notices;
 pub mod game;
+pub mod digimon_stats;
+mod mob_combat;
+pub mod partner_skills;
+pub mod skill_progression;
+mod quest_rules;
 pub use game::Feature14Repository;
 mod jump_booster;
 pub mod map_departure;
 pub mod portal;
+pub mod quest_kills;
 
 pub fn bootstrap_message() -> &'static str {
     "odmo application layer"

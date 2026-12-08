@@ -909,6 +909,7 @@ dependencies = [
  "odmo-persistence",
  "odmo-protocol",
  "odmo-types",
+ "sqlx",
  "tokio",
  "tracing",
  "tracing-subscriber",

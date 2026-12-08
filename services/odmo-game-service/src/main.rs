@@ -284,6 +284,8 @@ async fn run_client(
     let mut broadcast_rx: Option<mpsc::Receiver<Vec<u8>>> = None;
     let mut mob_sync = tokio::time::interval(Duration::from_secs(2));
     mob_sync.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut mob_combat = tokio::time::interval(Duration::from_millis(200));
+    mob_combat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut reader = FrameReader::default();
 
     loop {
@@ -300,9 +302,13 @@ async fn run_client(
                     }
                 }
                 _ = mob_sync.tick() => {
-                    let mut responses = app.reconcile_mob_visibility(session).await?;
-                    responses.extend(app.tick_enemy_combat(session).await?);
-                    for response in responses {
+                    for response in app.reconcile_mob_visibility(session).await? {
+                        socket.write_all(&ensure_modern_frame(&response)).await?;
+                    }
+                    continue;
+                }
+                _ = mob_combat.tick() => {
+                    for response in app.tick_enemy_combat(session).await? {
                         socket.write_all(&ensure_modern_frame(&response)).await?;
                     }
                     continue;

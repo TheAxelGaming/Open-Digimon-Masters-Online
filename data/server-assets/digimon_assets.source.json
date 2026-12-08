@@ -1,17 +1,17 @@
 {
-  "source": "modern-pack03-via-dmopacktoolkit",
-  "import_method": "extract-pack03-and-decode-digimonlistdata",
-  "toolkit": "DmoPackToolkit",
+  "source": "modern-pack03-extracted",
+  "import_method": "read-digimonlistdata-with-verified-payload-sha256",
+  "toolkit": "extraer-pack03-moderno.cjs",
   "pack_files": [
     {
       "name": "Pack03.hf",
-      "sha256": "8c2c3116928019b9c869bb5e90f73a47f5a5f505ed76e4d621e86e3ff74e954f"
+      "sha256": "e30044373d828b2354f34a4f254b65f93ae2e6d23c7954a2cd0d38ff61bb7488"
     },
     {
       "name": "Pack03.pf",
-      "sha256": "a22bb35f6c38d44c713c38afe53edcb140c026feabc717b829cded3fb089ce9f"
+      "sha256": "eb4eba648b303b91eb43ee0560b8dd3d53446e975e11034d60277ffc1cd8c070"
     }
   ],
-  "digimon_payload_path": "pack03-decoded\\data/bin/table/DigimonListData.payload.bin",
-  "digimon_payload_sha256": "af70ba0c13917bf5090330e0e66ed55a8befc0a18a014a30e3f31cc8f3cac543"
+  "digimon_payload_path": "data/bin/table/digimonlistdata.bin",
+  "digimon_payload_sha256": "72de16702cbc0efa53cfa51cf5efc57ef3441756833664cb1e656dabe2910727"
 }

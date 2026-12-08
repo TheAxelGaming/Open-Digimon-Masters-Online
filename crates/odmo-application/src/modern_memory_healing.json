@@ -1,0 +1,65 @@
+{
+  "9000604": {
+    "hp": 0,
+    "ds": 200,
+    "level": 1,
+    "range": 4000,
+    "cooldown_ms": 45000,
+    "memory_chips": 1,
+    "healing_percent": 20
+  },
+  "9000605": {
+    "hp": 0,
+    "ds": 200,
+    "level": 1,
+    "range": 4000,
+    "cooldown_ms": 45000,
+    "memory_chips": 2,
+    "healing_percent": 35
+  },
+  "9000606": {
+    "hp": 0,
+    "ds": 200,
+    "level": 1,
+    "range": 4000,
+    "cooldown_ms": 45000,
+    "memory_chips": 3,
+    "healing_percent": 50
+  },
+  "9010604": {
+    "hp": 0,
+    "ds": 200,
+    "level": 1,
+    "range": 4000,
+    "cooldown_ms": 45000,
+    "memory_chips": 3,
+    "healing_percent": 70
+  },
+  "9100604": {
+    "hp": 0,
+    "ds": 200,
+    "level": 1,
+    "range": 4000,
+    "cooldown_ms": 30000,
+    "memory_chips": 1,
+    "healing_percent": 15
+  },
+  "9100605": {
+    "hp": 0,
+    "ds": 200,
+    "level": 1,
+    "range": 4000,
+    "cooldown_ms": 30000,
+    "memory_chips": 2,
+    "healing_percent": 25
+  },
+  "9100606": {
+    "hp": 0,
+    "ds": 200,
+    "level": 1,
+    "range": 4000,
+    "cooldown_ms": 30000,
+    "memory_chips": 3,
+    "healing_percent": 35
+  }
+}

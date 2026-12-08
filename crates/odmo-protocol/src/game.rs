@@ -789,7 +789,7 @@ pub enum GameRequest {
     TimeChargeResult {
         charge_type: u8,
     },
-    WarpGateDungeon,
+    WarpGateDungeon { portal_id: i32 },
     /// `pDigimon::DigimonToSpirit` C→S — opcode 3240.
     /// `[u8 slot][string validation][i32 npc_id]`. The validation string carries
     /// the account secondary secret and is checked before any mutation.
@@ -1002,9 +1002,9 @@ impl GameConnectionPacket {
 /// Encode a single 28-byte evolution unit entry matching the client wire contract.
 pub fn encode_evo_unit_28(evo: &odmo_types::PartnerEvolutionSnapshot) -> [u8; 28] {
     let mut bytes = [0u8; 28];
-    let packed_exp = evo.skill_experience.max(0) as u32 & 0x03FF_FFFF;
-    let packed_flags =
-        (u32::from(evo.unlocked) & 0x0F) | ((u32::from(evo.skill_mastery) & 0xFF) << 4);
+    let packed_exp =
+        (evo.skill_experience.clamp(0, 0x03FF_FFFF) as u32) | (u32::from(evo.skill_mastery.min(63)) << 26);
+    let packed_flags = u32::from(evo.unlocked) & 0x0F;
     bytes[0..4].copy_from_slice(&packed_exp.to_le_bytes());
     bytes[4..8].copy_from_slice(&packed_flags.to_le_bytes());
     bytes[8] = evo.skill_points;
@@ -1104,9 +1104,27 @@ fn write_tactics_partner_entry(
         partner.clone_hp_level,
     );
     write_zero_i16s(writer, 3);
-    write_zero_i16s(writer, 10);
+    write_active_memory(writer, &partner.evolutions, partner.digimon_type);
     writer.write_i32(base_partner_handler.saturating_add(i32::from(wire_slot)));
     writer.write_u8(0);
+}
+
+fn write_active_memory(writer: &mut PacketWriter, evolutions: &[odmo_types::PartnerEvolutionSnapshot], form: i32) {
+    let active = evolutions.iter().take(18).enumerate()
+        .find(|(_, evolution)| evolution.evolution_type == form && evolution.memory_skills != [0; 2]);
+    if let Some((index, evolution)) = active {
+        writer.write_u8(0x4d);
+        writer.write_u8((index + 1) as u8);
+        writer.write_u16(0);
+        for id in evolution.memory_skills {
+            writer.write_u32(id);
+        }
+        for ready_at in evolution.memory_ready_at {
+            writer.write_u32(ready_at);
+        }
+    } else {
+        write_zero_i16s(writer, 10);
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1222,7 +1240,7 @@ impl GameInitialInfoPacket {
         );
         writer.write_u16(0);
         write_zero_i16s(&mut writer, 3);
-        write_zero_i16s(&mut writer, 10);
+        write_active_memory(&mut writer, active_evos, self.character.partner_current_type);
         writer.write_i32(active_partner_handler);
         writer.write_u8(0);
         let mut tactics_backups: Vec<(u8, &odmo_types::PartnerSlotSnapshot)> = self
@@ -8261,7 +8279,7 @@ pub enum MonsterAreaBody {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GameTwoMonsterAreaAttackPacket {
     pub caster: u32,
-    pub monster_id: u32, // CMonsterTable row key
+    pub monster_id: u32, // Monster skill table index in v487.
     pub body: MonsterAreaBody,
 }
 
@@ -8317,8 +8335,8 @@ impl GameTwoDoorObjectOpenPacket {
     }
 }
 
-/// One target hit entry of `MonsterAreaSkillHit` — opcode 16011: {u1 kind;
-/// u4 target_handler; u4 damage; u1 hit_flag}.
+/// One target hit entry of `MonsterAreaSkillHit` — opcode 16011: {u1 dead;
+/// u4 target_handler; i4 hp_delta; u1 hp_rate} in v487.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct MonsterAreaSkillHitRow {
     pub kind: u8,
@@ -8356,8 +8374,7 @@ impl MonsterAreaSkillHitPacket {
     }
 }
 
-/// `GameTwo::SkillAction` — opcode 16012: {u4 kind}; the client triggers
-/// the skill action only when kind is 4.
+/// Legacy codec for opcode 16012. The v487 monster skill uses opcodes 16010 and 16011.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GameTwoSkillActionPacket {
     pub kind: u32,
@@ -12487,6 +12504,27 @@ impl ReceiveExpPacket {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkillPointUpPacket {
+    pub handler: u32,
+    pub evolution_slot: u8,
+    pub points: u8,
+    pub mastery: u8,
+    pub experience: u32,
+}
+
+impl SkillPointUpPacket {
+    pub fn encode(self) -> Vec<u8> {
+        let mut writer = PacketWriter::new(game::SKILL_POINT_UP);
+        writer.write_u32(self.handler);
+        writer.write_u8(self.evolution_slot);
+        writer.write_u8(self.points);
+        writer.write_u8(self.mastery);
+        writer.write_u32(self.experience);
+        writer.finalize()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DigimonEvolutionSuccessPacket {
     pub digimon_handler: u32,
@@ -13564,8 +13602,17 @@ impl DigimonWalkPacket {
 
 /// A single monster walking to its authoritative position, in the v487 sync format.
 pub fn encode_mob_walk(mob: &MobSummary) -> Vec<u8> {
+    encode_mob_movement(mob, 5)
+}
+
+/// A single monster running to its authoritative position, in the v487 sync format.
+pub fn encode_mob_run(mob: &MobSummary) -> Vec<u8> {
+    encode_mob_movement(mob, 6)
+}
+
+fn encode_mob_movement(mob: &MobSummary, action: u8) -> Vec<u8> {
     let mut writer = PacketWriter::new(game::MAP_ENTITY);
-    writer.write_u8(5);
+    writer.write_u8(action);
     writer.write_u16(1);
     let handle = u32::from(entity_handle(mob.handler, mob.id)) & 0x3fff;
     writer.write_u32((4 << 14) | handle);
@@ -15226,12 +15273,7 @@ impl TryFrom<RawPacket> for GameRequest {
                 let charge_type = reader.read_u8()?;
                 Ok(Self::TimeChargeResult { charge_type })
             }
-            game::WARP_GATE_DUNGEON => {
-                if reader.remaining_len() >= 4 {
-                    let _portal_id = reader.read_u32()?;
-                }
-                Ok(Self::WarpGateDungeon)
-            }
+            game::WARP_GATE_DUNGEON => Ok(Self::WarpGateDungeon { portal_id: reader.read_i32()? }),
             game::DIGIMON_TO_SPIRIT => {
                 let slot = reader.read_u8()?;
                 let validation = reader.read_modern_utf8_string()?;
@@ -19884,6 +19926,12 @@ mod tests {
         assert_eq!(raw.packet_type, game::INSMAP_DUNGEON_FAIL);
         assert_eq!(raw.payload, 9u32.to_le_bytes());
 
+        let mut writer = PacketWriter::new(game::WARP_GATE_DUNGEON);
+        writer.write_u32(2043);
+        let entry = writer.finalize();
+        assert_eq!(GameRequest::try_from(PacketReader::from_frame(&entry).unwrap()).unwrap(),
+            GameRequest::WarpGateDungeon { portal_id: 2043 });
+
         let portal = SvrSelectPortalFailurePacket { skipped: 4 }.encode();
         let raw = PacketReader::from_frame(&portal).expect("frame should decode");
         assert_eq!(raw.packet_type, game::SVR_SELECT_PORTAL_FAILURE);
@@ -21484,12 +21532,13 @@ mod tests {
 
     #[test]
     fn mob_walk_packet_matches_v487_sync_layout() {
-        let frame = encode_mob_walk(&MobSummary {
+        let mob = MobSummary {
             handler: 1200,
             x: 34342,
             y: 30400,
             ..MobSummary::default()
-        });
+        };
+        let frame = encode_mob_walk(&mob);
         let message = PacketReader::from_frame(&frame).expect("frame should decode");
         assert_eq!(message.packet_type, game::MAP_ENTITY);
         assert_eq!(
@@ -21501,6 +21550,13 @@ mod tests {
                 0xc0, 0x76, 0, 0, // y
                 0, // End
             ],
+        );
+        let run = encode_mob_run(&mob);
+        let message = PacketReader::from_frame(&run).expect("run frame should decode");
+        assert_eq!(message.packet_type, game::MAP_ENTITY);
+        assert_eq!(
+            message.payload,
+            [6, 1, 0, 0xb0, 0x04, 0x01, 0, 0x26, 0x86, 0, 0, 0xc0, 0x76, 0, 0, 0],
         );
     }
 

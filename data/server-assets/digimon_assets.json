@@ -430,6 +430,21 @@
     "evolution_type": 8
   },
   {
+    "digimon_id": 25529,
+    "base_level": 41,
+    "evolution_type": 6
+  },
+  {
+    "digimon_id": 25530,
+    "base_level": 41,
+    "evolution_type": 6
+  },
+  {
+    "digimon_id": 25536,
+    "base_level": 41,
+    "evolution_type": 6
+  },
+  {
     "digimon_id": 31000,
     "base_level": 4,
     "evolution_type": 3
@@ -4218,6 +4233,36 @@
     "digimon_id": 77022,
     "base_level": 70,
     "evolution_type": 19
+  },
+  {
+    "digimon_id": 77023,
+    "base_level": 70,
+    "evolution_type": 6
+  },
+  {
+    "digimon_id": 77024,
+    "base_level": 70,
+    "evolution_type": 6
+  },
+  {
+    "digimon_id": 77025,
+    "base_level": 25,
+    "evolution_type": 5
+  },
+  {
+    "digimon_id": 77026,
+    "base_level": 35,
+    "evolution_type": 9
+  },
+  {
+    "digimon_id": 77027,
+    "base_level": 35,
+    "evolution_type": 9
+  },
+  {
+    "digimon_id": 77028,
+    "base_level": 35,
+    "evolution_type": 9
   },
   {
     "digimon_id": 77030,

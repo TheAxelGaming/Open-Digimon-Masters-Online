@@ -15,13 +15,45 @@ use odmo_protocol::character::{
 };
 use odmo_types::{
     Account, AccountId, CharacterSummary, DEFAULT_START_MAP_ID, DEFAULT_START_X, DEFAULT_START_Y,
-    GameServerTarget, GameSessionTicket,
+    GameServerTarget, GameSessionTicket, InventorySnapshot, QuestProgressSnapshot,
 };
 
 use crate::portal::PortalBridge;
 
 const HANDSHAKE_DEGREE: i16 = 32321;
 const HANDSHAKE_STAMP_MASK: u32 = 0xFFFF;
+
+/// Fields used to decide quest eligibility, progress, and rewards.
+pub fn same_quest_state(
+    current: &CharacterSummary,
+    observed: &CharacterSummary,
+    require_same_location: bool,
+) -> bool {
+    current.id == observed.id
+        && current.quest_progress == observed.quest_progress
+        && current.inventory == observed.inventory
+        && current.inventory_bits == observed.inventory_bits
+        && current.level == observed.level
+        && current.model == observed.model
+        && current.partner_level == observed.partner_level
+        && current.partner_current_type == observed.partner_current_type
+        && (!require_same_location
+            || (current.map_id, current.channel, current.x, current.y)
+                == (observed.map_id, observed.channel, observed.x, observed.y))
+}
+
+pub fn same_evolution_state(current: &CharacterSummary, observed: &CharacterSummary) -> bool {
+    current.id == observed.id
+        && current.partner_current_slot == observed.partner_current_slot
+        && current.partner_current_type == observed.partner_current_type
+        && current.partner_level == observed.partner_level
+        && current.partner_slots == observed.partner_slots
+        && current.quest_progress == observed.quest_progress
+        && current.xai == observed.xai
+        && current.digivice == observed.digivice
+        && current.current_ds == observed.current_ds
+        && current.current_xgauge == observed.current_xgauge
+}
 
 #[derive(Debug, Clone)]
 pub struct CharacterServiceConfig {
@@ -178,6 +210,15 @@ pub trait CharacterRepository: Send + Sync {
         Ok(())
     }
 
+    /// Commit the form, stats and consumed evolution resources together.
+    async fn commit_partner_evolution(
+        &self,
+        _observed: &CharacterSummary,
+        _next: &CharacterSummary,
+    ) -> anyhow::Result<Option<CharacterSummary>> {
+        anyhow::bail!("atomic evolution is unsupported by this repository")
+    }
+
     // ---- Extended persistence (Onda completa) -----------------------------
 
     /// Replace the character's quest progress.
@@ -187,6 +228,26 @@ pub trait CharacterRepository: Send + Sync {
         _progress: odmo_types::QuestProgressSnapshot,
     ) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// Save a quest change and its optional inventory changes against the state that was checked.
+    async fn commit_quest_change(
+        &self,
+        observed: &CharacterSummary,
+        progress: QuestProgressSnapshot,
+        inventory: Option<InventorySnapshot>,
+    ) -> anyhow::Result<bool> {
+        self.commit_quest_change_checked(observed, progress, inventory, false).await
+    }
+
+    async fn commit_quest_change_checked(
+        &self,
+        _observed: &CharacterSummary,
+        _progress: QuestProgressSnapshot,
+        _inventory: Option<InventorySnapshot>,
+        _require_same_location: bool,
+    ) -> anyhow::Result<bool> {
+        anyhow::bail!("atomic quest changes are unsupported by this repository")
     }
 
     /// Replace the character's encyclopedia.
@@ -385,8 +446,9 @@ pub trait CharacterRepository: Send + Sync {
         _tamer_exp: i64,
         _partner_level: u8,
         _partner_exp: i64,
-    ) -> anyhow::Result<()> {
-        Ok(())
+        _skill_award: crate::skill_progression::SkillExperienceAward,
+    ) -> anyhow::Result<Option<crate::skill_progression::SkillMasteryUpdate>> {
+        Ok(None)
     }
 
     /// Read the D-Unit (Union hacking tool) slots installed on a character.

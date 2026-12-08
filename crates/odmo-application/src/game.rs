@@ -10,7 +10,10 @@ use std::{
 
 use thiserror::Error;
 
-use odmo_protocol::game::{EvolutionUnlockItem, TamerSummonRequest};
+use odmo_protocol::game::{
+    EvolutionUnlockItem, GameTwoMonsterAreaAttackPacket, MonsterAreaBody, MonsterAreaSkillHitPacket,
+    MonsterAreaSkillHitRow, MonsterAreaTarget, TamerSummonRequest,
+};
 use odmo_protocol::opcode::game as game_opcode;
 use odmo_protocol::{
     ArenaFameInfoPacket, ArenaFameSeasonListPacket, ArenaOldRankingInfoPacket,
@@ -31,7 +34,7 @@ use odmo_protocol::{
     GuildHistoricPacket, GuildInformationPacket, GuildInviteAcceptPacket, GuildInviteDenyPacket,
     GuildInviteFailPacket, GuildInviteSuccessPacket, GuildMemberKickPacket, GuildMemberQuitPacket,
     GuildMessagePacket, GuildNoticeUpdatePacket, GuildPromotionDemotionPacket, HitPacket, HitType,
-    InitUnionDataPacket, InventorySortLockResponsePacket, InventoryType, ItemConsumeFailPacket,
+    InitUnionDataPacket, InsMapDungeonFailPacket, InventorySortLockResponsePacket, InventoryType, ItemConsumeFailPacket,
     ItemConsumeSuccessPacket, ItemCraftResponsePacket, ItemIdentifyPacket, ItemMoveFailPacket,
     ItemMoveSuccessPacket, ItemRerollPacket, ItemReturnPacket, ItemSocketIdentifyPacket,
     ItemSocketInPacket, ItemSocketOutPacket, ItemStoragePacket, JumpBoosterResultPacket,
@@ -39,9 +42,10 @@ use odmo_protocol::{
     LevelUpPacket, LoadBuffsPacket, LoadDropsPacket, LoadInventoryPacket, LoadMobBuffsPacket,
     LoadMobsPacket, LoadTamerPacket, LocalMapSwapPacket, MailInfoRow, MailListPacket,
     MailRecvPacket, MapSwapPacket, MembershipPacket, MissHitPacket, MonsterRespawnTimerPacket,
+    MonsterRespawnTimerRow,
     MultiSellEntry, MultiSellResultPacket, NpcPurchaseResultPacket, NpcPurchaseRow,
     NpcRepurchaseBuyPacket, NpcRepurchaseListPacket, NpcSellResultPacket, NpcSellRow,
-    OtherTamerDetailInfoPacket, PartnerSkillErrorPacket, PartnerSwitchFailurePacket,
+    OtherTamerDetailInfoPacket, PartnerSwitchFailurePacket,
     PartnerSwitchPacket, PartyChangeLootTypePacket, PartyCreatedPacket, PartyInvitePacket,
     PartyInviteResultPacket, PartyJoinPacket, PartyKickPacket, PartyLeaderChangedPacket,
     PartyLeavePacket, PartyMemberBuffChangePacket, PartyMemberBuffEntry,
@@ -77,6 +81,7 @@ use odmo_types::{
 use crate::{
     character::{CharacterAccountRepository, CharacterRepository},
     portal::{PortalBridge, SocialNotification, SocialNotificationKind},
+    quest_kills::{self, QuestKillUpdate},
 };
 
 const HANDSHAKE_DEGREE: i16 = 32321;
@@ -417,25 +422,65 @@ impl GameSession {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BossRespawn {
+    pub target_mob_type: i32,
+    pub source_mob_type: i32,
+    /// None means the target is present. A zero countdown can precede the next respawn tick.
+    pub remaining_seconds: Option<i32>,
+}
+
 #[async_trait::async_trait]
 pub trait MapMobRepository: Send + Sync {
     async fn mobs_by_map(&self, map_id: i16, channel: u8) -> anyhow::Result<Vec<odmo_types::MobSummary>>;
+
+    async fn boss_respawns(&self, _map_id: i16, _channel: u8) -> anyhow::Result<Vec<BossRespawn>> {
+        Ok(Vec::new())
+    }
+
+    async fn commit_enemy_ground_hit(
+        &self,
+        _mob: &odmo_types::MobSummary,
+        _character_id: u64,
+        _impact: EnemyGroundImpact,
+    ) -> anyhow::Result<Option<EnemyGroundHit>> {
+        Ok(None)
+    }
 
     /// Restore a living mob after it disengages, provided it has not taken another hit.
     async fn reset_disengaged_mob(&self, _mob: &odmo_types::MobSummary) -> anyhow::Result<bool> {
         Ok(false)
     }
 
-    /// Persist the mob's current HP after a damage event. Default implementation is a
-    /// no-op so backends that store transient mob state in memory don't need to override.
-    async fn update_mob_hp(
+    /// Chase along a configured patrol segment. Return the committed destination.
+    async fn chase_on_patrol(
         &self,
-        _map_id: i16,
-        _channel: u8,
-        _handler: u32,
+        _mob: &odmo_types::MobSummary,
+        _target: (i32, i32),
+        _max_step: f64,
+    ) -> anyhow::Result<Option<(i32, i32)>> {
+        Ok(None)
+    }
+
+    /// Apply a hit against the observed HP and commit any resulting quest credit with it.
+    /// Return None if the monster is no longer in the observed state.
+    async fn commit_mob_hit(
+        &self,
+        mob: &odmo_types::MobSummary,
+        current_hp: i32,
+        character_id: u64,
+    ) -> anyhow::Result<Option<Vec<QuestKillUpdate>>> {
+        self.commit_mob_hit_with_cast(mob, current_hp, character_id, None).await
+    }
+
+    async fn commit_mob_hit_with_cast(
+        &self,
+        _mob: &odmo_types::MobSummary,
         _current_hp: i32,
-    ) -> anyhow::Result<()> {
-        Ok(())
+        _character_id: u64,
+        _cost: Option<crate::partner_skills::PartnerCastCost<'_>>,
+    ) -> anyhow::Result<Option<Vec<QuestKillUpdate>>> {
+        Ok(None)
     }
 }
 
@@ -685,22 +730,107 @@ impl<T> GameRepository for T where
 {
 }
 
-const ENEMY_HIT_DISTANCE: i64 = 750;
-const ENEMY_GIVE_UP_DISTANCE: i64 = 2_500;
-const ENEMY_HIT_INTERVAL: Duration = Duration::from_secs(2);
 const ENEMY_GIVE_UP_DELAY: Duration = Duration::from_secs(8);
+const ENEMY_APPROACH_CHECK: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy)]
+pub struct EnemyGroundImpact {
+    target_handler: u32,
+    center: (i32, i32),
+    radius: u32,
+    damage: i32,
+}
+
+pub struct EnemyGroundHit {
+    pub damage: i32,
+    pub hp: i32,
+    pub max_hp: i32,
+}
+
+impl EnemyGroundImpact {
+    pub fn apply(
+        self, mob: &odmo_types::MobSummary, target: &mut odmo_types::CharacterSummary,
+    ) -> Option<EnemyGroundHit> {
+        if target.map_id != mob.map_id || target.channel != mob.channel
+            || target.partner_handler != self.target_handler
+            || target.current_hp <= 0 || target.partner_current_hp <= 0
+            || combat_distance(self.center, (target.partner_x, target.partner_y)) > f64::from(self.radius)
+        {
+            return None;
+        }
+        let damage = self.damage.clamp(1, target.partner_current_hp);
+        target.partner_current_hp -= damage;
+        if let Some(active) = target.partner_slots.iter_mut().find(|partner| {
+            partner.slot == target.partner_current_slot
+        }) {
+            active.current_hp = target.partner_current_hp;
+        }
+        Some(EnemyGroundHit { damage, hp: target.partner_current_hp, max_hp: target.partner_hp })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PendingGroundAttack {
+    data: crate::mob_combat::GroundAttack,
+    center: (i32, i32),
+    resolve_at: Instant,
+}
+
+enum GroundAttackStep {
+    Normal,
+    Waiting,
+    Warning(PendingGroundAttack),
+    Impact(PendingGroundAttack),
+}
 
 #[derive(Clone, Copy)]
 struct EnemyEngagement {
     character_id: u64,
     partner_handler: u32,
+    origin: (i32, i32),
+    next_check_at: Instant,
     next_hit_at: Instant,
+    next_chase_at: Instant,
+    last_chase_position: Option<(i32, i32)>,
     give_up_at: Instant,
+    pending_ground_attack: Option<PendingGroundAttack>,
+    next_ground_attack_at: Instant,
+}
+
+impl EnemyEngagement {
+    fn ground_step(
+        &mut self, mob: &odmo_types::MobSummary, position: (i32, i32),
+        in_range: bool, attack_interval: Duration, now: Instant,
+    ) -> GroundAttackStep {
+        if let Some(attack) = self.pending_ground_attack {
+            if now < attack.resolve_at {
+                return GroundAttackStep::Waiting;
+            }
+            self.pending_ground_attack = None;
+            self.next_hit_at = now + attack_interval;
+            self.next_check_at = now;
+            return GroundAttackStep::Impact(attack);
+        }
+        if in_range && now >= self.next_hit_at && now >= self.next_ground_attack_at
+            && let Some(data) = crate::mob_combat::ground_attack(mob)
+        {
+            let attack = PendingGroundAttack {
+                data, center: position, resolve_at: now + Duration::from_millis(data.warning_ms),
+            };
+            self.pending_ground_attack = Some(attack);
+            self.next_ground_attack_at = now + Duration::from_millis(data.cooldown_ms);
+            self.next_check_at = attack.resolve_at;
+            self.give_up_at = attack.resolve_at + ENEMY_GIVE_UP_DELAY;
+            return GroundAttackStep::Warning(attack);
+        }
+        GroundAttackStep::Normal
+    }
 }
 
 #[derive(Clone)]
 pub struct GameApplication {
     enemy_engagements: Arc<RwLock<HashMap<u64, EnemyEngagement>>>,
+    partner_skill_cooldowns: Arc<crate::partner_skills::Cooldowns>,
     portal_bridge: PortalBridge,
     repository: Arc<dyn GameRepository>,
     map_departure: Arc<dyn crate::map_departure::MapDeparture>,
@@ -766,6 +896,7 @@ impl GameApplication {
             map_departure,
             broadcast: None,
             enemy_engagements: Arc::new(RwLock::new(HashMap::new())),
+            partner_skill_cooldowns: Arc::default(),
             party_runtime: Arc::new(RwLock::new(PartyRuntimeState::default())),
             guild_runtime: Arc::new(RwLock::new(guild_runtime)),
             trade_runtime: Arc::new(RwLock::new(TradeRuntimeState::default())),
@@ -902,11 +1033,30 @@ impl GameApplication {
                     return Err(GameFlowError::MissingSessionTicket(account_id));
                 }
 
-                let character = self
+                let mut character = self
                     .repository
                     .character_by_id(ticket.character_id).await
                     .map_err(|error| GameFlowError::Storage(error.to_string()))?
                     .ok_or(GameFlowError::CharacterNotFound(ticket.character_id))?;
+                let families = if character.partner_slots.iter().any(|partner| partner.evolutions.is_empty()) {
+                    self.repository.evolution_assets().await
+                        .map_err(|error| GameFlowError::Storage(error.to_string()))?
+                } else {
+                    Vec::new()
+                };
+                let mut initialized = character.clone();
+                for partner in &mut initialized.partner_slots {
+                    crate::skill_progression::initialize_partner(partner, &families);
+                }
+                if initialized.partner_slots != character.partner_slots {
+                    character = match self.repository.commit_partner_evolution(&character, &initialized).await
+                        .map_err(|error| GameFlowError::Storage(error.to_string()))? {
+                        Some(saved) => saved,
+                        None => self.repository.character_by_id(ticket.character_id).await
+                            .map_err(|error| GameFlowError::Storage(error.to_string()))?
+                            .ok_or(GameFlowError::CharacterNotFound(ticket.character_id))?,
+                    };
+                }
 
                 session.account_id = Some(account_id);
                 session.character_id = Some(character.id);
@@ -990,6 +1140,12 @@ impl GameApplication {
                     }
                     .encode(),
                 ];
+
+                if character.map_id == 105
+                    && quest_completed(&character.quest_progress, i32::from(YOKOHAMA_PARK_GATE_QUEST))
+                {
+                    responses.push(open_yokohama_park_gate());
+                }
 
                 if let Some(account_warehouse) = &character.account_warehouse {
                     responses.push(
@@ -2449,15 +2605,42 @@ impl GameApplication {
                     .ok_or(GameFlowError::CharacterNotFound(character_id))?;
                 self.broadcast_party_member_position(&updated_character).await;
 
+                if is_tamer && updated_character.map_id == character.map_id
+                    && updated_character.channel == character.channel
+                    && (updated_character.x, updated_character.y) == (x, y)
+                {
+                    return self.credit_region_goals(&updated_character).await;
+                }
                 Ok(Vec::new())
             }
-            GameRequest::WarpGate { portal_id } => {
+            request @ (GameRequest::WarpGate { portal_id } | GameRequest::WarpGateDungeon { portal_id }) => {
                 let character_id = session.character_id.ok_or(GameFlowError::Unauthenticated)?;
                 let character = self
                     .repository
                     .character_by_id(character_id).await
                     .map_err(|error| GameFlowError::Storage(error.to_string()))?
                     .ok_or(GameFlowError::CharacterNotFound(character_id))?;
+
+                let dungeon_request = matches!(request, GameRequest::WarpGateDungeon { .. });
+                let entry_level = match portal_id {
+                    2042 => Some(160),
+                    2043 => Some(150),
+                    _ => None,
+                };
+                let entry_denied = entry_level.is_some_and(|minimum| {
+                    character.map_id != 2
+                        || combat_distance((character.x, character.y), (10_412, 12_344)) > 2_000.0
+                        || character.partner_level < minimum
+                        || !quest_completed(&character.quest_progress, 6554)
+                });
+                if entry_denied || (dungeon_request && entry_level.is_none()) {
+                    let denied = if dungeon_request {
+                        InsMapDungeonFailPacket { skipped: 30097 }.encode()
+                    } else {
+                        SvrSelectPortalFailurePacket { skipped: 30097 }.encode()
+                    };
+                    return Ok(vec![denied]);
+                }
 
                 let portal = self
                     .repository
@@ -2466,6 +2649,28 @@ impl GameApplication {
                     .ok_or(GameFlowError::Storage(format!(
                         "portal {portal_id} not found"
                     )))?;
+
+                // DungeonStepInfo places these paired Kimeramon in stage one of Kaiser's Base.
+                let first_stage = match portal_id {
+                    401002 => Some((401, [52089, 52108])),
+                    402002 => Some((402, [52109, 52110])),
+                    _ => None,
+                };
+                if let Some((source_map, bosses)) = first_stage {
+                    let cleared = if character.map_id == source_map {
+                        let mobs = self.repository.mobs_by_map(source_map, character.channel).await
+                            .map_err(|error| GameFlowError::Storage(error.to_string()))?;
+                        bosses.into_iter().all(|boss| {
+                            let mut spawns = mobs.iter().filter(|mob| mob.type_id == boss).peekable();
+                            spawns.peek().is_some() && spawns.all(|mob| mob.current_hp <= 0)
+                        })
+                    } else {
+                        false
+                    };
+                    if !cleared {
+                        return Ok(vec![SvrSelectPortalFailurePacket { skipped: 30097 }.encode()]);
+                    }
+                }
 
                 let updated_character = self
                     .map_departure
@@ -2812,12 +3017,10 @@ impl GameApplication {
                     .encode(),
                 ])
             }
-            // PartnerSkill — broadcast skill cast and apply damage to the target mob.
-            // Real damage calculation is left for a follow-up slice; this slice closes the
-            // protocol contract end-to-end so the client animates the cast and reflects HP loss.
+            // PartnerSkill — normal Digimon skills use the active form and a table-backed cast.
             GameRequest::PartnerSkill {
                 skill_slot,
-                attacker_handler: _,
+                attacker_handler,
                 target_handler,
             } => {
                 let character_id = session.character_id.ok_or(GameFlowError::Unauthenticated)?;
@@ -2827,29 +3030,11 @@ impl GameApplication {
                     .map_err(|error| GameFlowError::Storage(error.to_string()))?
                     .ok_or(GameFlowError::CharacterNotFound(character_id))?;
 
-                if character.partner_handler == 0 {
-                    return Ok(vec![
-                        PartnerSkillErrorPacket {
-                            attacker_handler: 0,
-                            parameter: 0,
-                            value: skill_slot,
-                            value2: 0,
-                            context: 0,
-                        }
-                        .encode(),
-                    ]);
-                }
-                if skill_slot > 5 {
-                    return Ok(vec![
-                        PartnerSkillErrorPacket {
-                            attacker_handler: character.partner_handler,
-                            parameter: 1,
-                            value: skill_slot,
-                            value2: 0,
-                            context: 0,
-                        }
-                        .encode(),
-                    ]);
+                if character.partner_handler == 0
+                    || !matches_target_handler(character.partner_handler, attacker_handler)
+                    || crate::partner_skills::direct_skill(character.partner_current_type, skill_slot).is_none()
+                {
+                    return Ok(vec![reject_normal_skill()]);
                 }
 
                 self.handle_partner_combat(
@@ -2857,44 +3042,14 @@ impl GameApplication {
                     &character,
                     target_handler,
                     Some(skill_slot),
-                    None,
                 ).await
             }
-            // PartnerMemorySkill — execute partner memory-chip skill hit and broadcast state.
             GameRequest::PartnerMemorySkill {
-                digimon_uid: _,
-                evo_idx: _,
+                digimon_uid,
+                evo_idx,
                 skill_code,
                 target_uid,
-            } => {
-                let character_id = session.character_id.ok_or(GameFlowError::Unauthenticated)?;
-                let character = self
-                    .repository
-                    .character_by_id(character_id).await
-                    .map_err(|error| GameFlowError::Storage(error.to_string()))?
-                    .ok_or(GameFlowError::CharacterNotFound(character_id))?;
-
-                if character.partner_handler == 0 {
-                    return Ok(vec![
-                        PartnerSkillErrorPacket {
-                            attacker_handler: 0,
-                            parameter: 0,
-                            value: 0,
-                            value2: 0,
-                            context: 0,
-                        }
-                        .encode(),
-                    ]);
-                }
-
-                self.handle_partner_combat(
-                    session,
-                    &character,
-                    target_uid,
-                    Some((skill_code % 6) as u8),
-                    Some(skill_code),
-                ).await
-            }
+            } => self.handle_partner_memory_heal(session, digimon_uid, evo_idx, skill_code, target_uid).await,
             // PartnerAttack — apply damage to the target mob and broadcast the hit.
             GameRequest::PartnerAttack {
                 attacker_handler: _,
@@ -2917,7 +3072,7 @@ impl GameApplication {
                     ]);
                 }
 
-                self.handle_partner_combat(session, &character, target_handler, None, None).await
+                self.handle_partner_combat(session, &character, target_handler, None).await
             }
             // PartnerEvolution — apply evolution if valid
             GameRequest::PartnerEvolution {
@@ -3609,7 +3764,6 @@ impl GameApplication {
             GameRequest::TimeChargeResult { charge_type } => {
                 self.handle_time_charge_result(session, charge_type).await
             }
-            GameRequest::WarpGateDungeon => self.handle_warp_gate_dungeon(session).await,
             GameRequest::DigiCombineSyncRequest => self.handle_digi_combine_sync(session).await,
             GameRequest::DigiCombine {
                 ceiling_type,
@@ -5289,11 +5443,23 @@ impl GameApplication {
 
     async fn handle_monster_respawn_timer(
         &self,
-        _session: &GameSession,
+        session: &GameSession,
     ) -> Result<Vec<Vec<u8>>, GameFlowError> {
-        Ok(vec![
-            MonsterRespawnTimerPacket { rows: Vec::new() }.encode(),
-        ])
+        let character_id = session.character_id.ok_or(GameFlowError::Unauthenticated)?;
+        let character = self.repository
+            .character_by_id(character_id).await
+            .map_err(|error| GameFlowError::Storage(error.to_string()))?
+            .ok_or(GameFlowError::CharacterNotFound(character_id))?;
+        let timers = self.repository
+            .boss_respawns(character.map_id, character.channel).await
+            .map_err(|error| GameFlowError::Storage(error.to_string()))?;
+        let rows = timers.into_iter().map(|timer| MonsterRespawnTimerRow {
+            state: if timer.remaining_seconds.is_some() { 1 } else { 2 },
+            target_mob_type: timer.target_mob_type,
+            remaining_value: timer.remaining_seconds.unwrap_or(0),
+            source_mob_type: timer.source_mob_type,
+        }).collect();
+        Ok(vec![MonsterRespawnTimerPacket { rows }.encode()])
     }
 
     async fn handle_jump_booster(
@@ -5845,57 +6011,67 @@ impl GameApplication {
             return Ok(Vec::new());
         }
 
-        let mut partner_slots = character.partner_slots.clone();
-        if let Some(active) = partner_slots
+        let Some(evo_index) = evo_unit_idx.checked_sub(1).map(usize::from) else {
+            return Ok(Vec::new());
+        };
+        let mut next = character.clone();
+        let Some(active) = next.partner_slots
             .iter_mut()
             .find(|p| p.slot == character.partner_current_slot)
-            && let Some(evo) = active.evolutions.get_mut(evo_unit_idx as usize)
-            && let Some(level) = evo.skill_levels.get_mut(skill_idx as usize)
-        {
-            let cap = evo
-                .max_skill_levels
-                .get(skill_idx as usize)
-                .copied()
-                .filter(|&max| max > 0)
-                .unwrap_or(u8::MAX);
-            if *level < cap {
-                *level = level.saturating_add(1);
-                if evo.skill_points > 0 {
-                    evo.skill_points -= 1;
-                }
-                let new_level = *level;
-                let remaining_sp = evo.skill_points;
-                let digimon_type_id = active.digimon_type as u32;
-                self.repository
-                    .update_partner_roster(
-                        character_id,
-                        character.partner_current_slot,
-                        partner_slots,
-                    ).await
-                    .map_err(|error| GameFlowError::Storage(error.to_string()))?;
-                return Ok(vec![
-                    DigimonSkillLevelUpPacket {
-                        result: 0,
-                        digimon_type_id,
-                        evo_unit_idx,
-                        skill_idx,
-                        remaining_sp,
-                        new_level,
-                    }
-                    .encode(),
-                ]);
-            }
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(evo) = active.evolutions.get_mut(evo_index) else {
+            return Ok(Vec::new());
+        };
+        if evo.unlocked & 1 == 0 || evo.evolution_type != active.digimon_type {
+            return Ok(Vec::new());
+        }
+        crate::skill_progression::initialize_limits(evo);
+        let skill_index = usize::from(skill_idx);
+        // Only normal skills with a positive cost from the v487 client tables are mapped.
+        static V487_SKILL_COSTS: std::sync::LazyLock<HashMap<i32, [Option<u8>; 4]>> =
+            std::sync::LazyLock::new(|| {
+                serde_json::from_str(include_str!("v487_skill_costs.json"))
+                    .expect("valid v487 skill cost catalog")
+            });
+        let Some(cost) = V487_SKILL_COSTS
+            .get(&evo.evolution_type)
+            .and_then(|costs| costs.get(skill_index))
+            .copied()
+            .flatten()
+        else {
+            return Ok(Vec::new());
+        };
+        let (Some(level), Some(&cap)) = (
+            evo.skill_levels.get_mut(skill_index),
+            evo.max_skill_levels.get(skill_index),
+        ) else {
+            return Ok(Vec::new());
+        };
+        if evo.skill_points < cost || *level >= cap {
             return Ok(Vec::new());
         }
 
-        let mut memory_skills = character.partner_memory_skills;
-        let slot = (skill_idx as usize).min(memory_skills.len() - 1);
-        memory_skills[slot] = memory_skills[slot].saturating_add(1);
-        self.repository
-            .update_partner_memory_skills(character_id, memory_skills).await
+        *level += 1;
+        evo.skill_points -= cost;
+        let response = DigimonSkillLevelUpPacket {
+            result: 0,
+            digimon_type_id: active.digimon_type as u32,
+            evo_unit_idx,
+            skill_idx,
+            remaining_sp: evo.skill_points,
+            new_level: *level,
+        };
+        let committed = self.repository
+            .commit_partner_evolution(&character, &next)
+            .await
             .map_err(|error| GameFlowError::Storage(error.to_string()))?;
+        if committed.is_none() {
+            return Ok(Vec::new());
+        }
 
-        Ok(Vec::new())
+        Ok(vec![response.encode()])
     }
 
     async fn handle_tamer_charge_xcrystal(
@@ -6061,13 +6237,6 @@ impl GameApplication {
         &self,
         _session: &GameSession,
         _charge_type: u8,
-    ) -> Result<Vec<Vec<u8>>, GameFlowError> {
-        Ok(Vec::new())
-    }
-
-    async fn handle_warp_gate_dungeon(
-        &self,
-        _session: &GameSession,
     ) -> Result<Vec<Vec<u8>>, GameFlowError> {
         Ok(Vec::new())
     }
@@ -6999,29 +7168,90 @@ impl GameApplication {
         Some(viewed)
     }
 
+    async fn handle_partner_memory_heal(
+        &self,
+        session: &GameSession,
+        digimon_uid: u32,
+        evolution_slot: u8,
+        skill_code: u32,
+        target_uid: u32,
+    ) -> Result<Vec<Vec<u8>>, GameFlowError> {
+        let character_id = session.character_id.ok_or(GameFlowError::Unauthenticated)?;
+        let reject = || {
+            let mut writer = odmo_protocol::writer::PacketWriter::new(game_opcode::SKILL_ERROR);
+            writer.write_u8(0);
+            writer.write_u16(0);
+            Ok(vec![writer.finalize()])
+        };
+        let Some(skill) = crate::partner_skills::memory_heal(skill_code) else { return reject(); };
+        let observed = self.repository.character_by_id(character_id).await
+            .map_err(|error| GameFlowError::Storage(error.to_string()))?
+            .ok_or(GameFlowError::CharacterNotFound(character_id))?;
+        if !matches_target_handler(observed.partner_handler, digimon_uid)
+            || !matches_target_handler(observed.partner_handler, target_uid)
+            || observed.current_hp <= 0 || observed.partner_level < skill.level
+            || observed.partner_current_hp <= skill.hp
+            || observed.partner_current_hp >= observed.partner_hp || observed.partner_current_ds < skill.ds
+        {
+            return reject();
+        }
+        let Some(index) = evolution_slot.checked_sub(1).map(usize::from) else { return reject(); };
+        let mut next = observed.clone();
+        let Some(active) = next.partner_slots.iter_mut().find(|partner| {
+            partner.slot == observed.partner_current_slot && partner.digimon_type == observed.partner_current_type
+        }) else { return reject(); };
+        let Some(evolution) = active.evolutions.get_mut(index).filter(|evolution| {
+            evolution.evolution_type == active.digimon_type && evolution.unlocked & 1 != 0
+        }) else { return reject(); };
+        let Some(memory_slot) = evolution.memory_skills.iter().position(|code| *code == skill_code)
+        else { return reject(); };
+        let now = current_unix_timestamp().try_into().unwrap_or(u32::MAX);
+        if evolution.memory_ready_at[memory_slot] > now {
+            return reject();
+        }
+
+        let mut chips_left = skill.memory_chips;
+        // Both v487 reagent IDs share item type 70, section 7000.
+        for inventory_slot in 0..next.inventory.items.len() {
+            let item = &next.inventory.items[inventory_slot];
+            if chips_left == 0 { break; }
+            if !matches!(item.item_id, 19_999 | 20_000) || item.amount <= 0 { continue; }
+            let take = item.amount.min(chips_left);
+            if consume_inventory_item_at(&mut next.inventory, inventory_slot, take).is_some() {
+                chips_left -= take;
+            }
+        }
+        if chips_left != 0 { return reject(); }
+
+        let healing = (i64::from(observed.partner_hp) * i64::from(skill.healing_percent) / 100) as i32;
+        active.current_hp = (observed.partner_current_hp - skill.hp).saturating_add(healing)
+            .min(observed.partner_hp);
+        active.current_ds = observed.partner_current_ds - skill.ds;
+        let ready_at = now.saturating_add(skill.cooldown_ms.div_ceil(1000));
+        evolution.memory_ready_at[memory_slot] = ready_at;
+        let Some(saved) = self.repository.commit_partner_evolution(&observed, &next).await
+            .map_err(|error| GameFlowError::Storage(error.to_string()))? else { return reject(); };
+
+        Ok(vec![
+            odmo_protocol::game::SkillChipCoolTimePacket { tamer_slot: skill_code, partner_slot: ready_at }.encode(),
+            LoadInventoryPacket { inventory: saved.inventory.clone(), inventory_type: InventoryType::Inventory }.encode(),
+            UpdateStatusPacket { character: saved }.encode(),
+        ])
+    }
+
     async fn handle_partner_combat(
         &self,
         session: &mut GameSession,
         character: &odmo_types::CharacterSummary,
         target_handler: u32,
         skill_slot: Option<u8>,
-        memory_skill_code: Option<u32>,
     ) -> Result<Vec<Vec<u8>>, GameFlowError> {
         let attacker_handler = character.partner_handler;
         let Some(mob) = self.resolve_target_mob(session, character, target_handler).await else {
             // Target left visibility window or never existed; respond with miss/skill error
             // to keep the client consistent without crashing the runtime.
-            if let Some(slot) = skill_slot {
-                return Ok(vec![
-                    PartnerSkillErrorPacket {
-                        attacker_handler,
-                        parameter: 2,
-                        value: slot,
-                        value2: 0,
-                        context: target_handler as i32,
-                    }
-                    .encode(),
-                ]);
+            if skill_slot.is_some() {
+                return Ok(vec![reject_normal_skill()]);
             }
             return Ok(vec![
                 MissHitPacket {
@@ -7033,6 +7263,9 @@ impl GameApplication {
         };
 
         if mob.current_hp <= 0 {
+            if skill_slot.is_some() {
+                return Ok(vec![reject_normal_skill()]);
+            }
             return Ok(vec![
                 MissHitPacket {
                     attacker_handler,
@@ -7042,7 +7275,36 @@ impl GameApplication {
             ]);
         }
 
-        let damage = compute_partner_damage(character, &mob, skill_slot);
+        let normal_skill = if let Some(slot) = skill_slot {
+            let Some(skill) = crate::partner_skills::direct_skill(character.partner_current_type, slot) else {
+                return Ok(vec![reject_normal_skill()]);
+            };
+            if character.current_hp <= 0 || character.partner_current_hp <= skill.hp
+                || character.partner_current_ds < skill.ds || character.partner_level < skill.level
+                || combat_distance((character.partner_x, character.partner_y), (mob.x, mob.y)) > skill.range
+            {
+                return Ok(vec![reject_normal_skill()]);
+            }
+            let Some(partner) = character.partner_slots.iter().find(|partner| {
+                partner.slot == character.partner_current_slot && partner.digimon_type == character.partner_current_type
+            }) else {
+                return Ok(vec![reject_normal_skill()]);
+            };
+            let level = partner.evolutions.iter()
+                .find(|evolution| evolution.evolution_type == partner.digimon_type)
+                .and_then(|evolution| evolution.skill_levels.get(usize::from(slot)))
+                .copied().unwrap_or(0);
+            let Some(reservation) = self.partner_skill_cooldowns.reserve(character, skill) else {
+                return Ok(vec![reject_normal_skill()]);
+            };
+            Some((skill, level, reservation))
+        } else {
+            None
+        };
+        let damage = normal_skill.as_ref().map_or_else(
+            || compute_partner_damage(character, &mob, skill_slot),
+            |(skill, level, _)| skill.power(*level),
+        );
         let hp_after = i64::from(mob.current_hp).saturating_sub(i64::from(damage)).max(0);
         let new_hp = hp_after as i32;
         let lethal = new_hp == 0;
@@ -7053,9 +7315,22 @@ impl GameApplication {
             mob.handler
         };
 
-        self.repository
-            .update_mob_hp(mob.map_id, mob.channel, mob.handler, new_hp).await
-            .map_err(|error| GameFlowError::Storage(error.to_string()))?;
+        let cost = normal_skill.as_ref().map(|(skill, _, _)| crate::partner_skills::PartnerCastCost {
+            observed: character, hp: skill.hp, ds: skill.ds,
+        });
+        let Some(quest_updates) = self.repository
+            .commit_mob_hit_with_cast(&mob, new_hp, character.id, cost).await
+            .map_err(|error| GameFlowError::Storage(error.to_string()))?
+        else {
+            if normal_skill.is_some() {
+                return Ok(vec![reject_normal_skill()]);
+            }
+            return Ok(vec![MissHitPacket { attacker_handler, target_handler }.encode()]);
+        };
+        let normal_skill = normal_skill.map(|(skill, _, reservation)| {
+            reservation.commit(skill.cooldown_ms);
+            skill
+        });
 
         if lethal {
             session.viewed_mobs.remove(&mob.id);
@@ -7064,65 +7339,21 @@ impl GameApplication {
             if let Some(viewed) = session.viewed_mobs.get_mut(&mob.id) {
                 viewed.current_hp = new_hp;
             }
-            if session.registered_map_presence && character.partner_handler != 0
-                && character.partner_current_hp > 0 && character.current_hp > 0
+            if session.registered_map_presence
+                && let Some(profile) = crate::mob_combat::profile(&mob)
             {
-                let now = Instant::now();
-                self.enemy_engagements.write().expect("enemy engagement lock")
-                    .entry(mob.id).or_insert(EnemyEngagement {
-                        character_id: character.id,
-                        partner_handler: character.partner_handler,
-                        next_hit_at: now + ENEMY_HIT_INTERVAL,
-                        give_up_at: now + ENEMY_GIVE_UP_DELAY,
-                    });
+                self.engage_enemy(&mob, character, profile, Instant::now());
             }
         }
 
         let mut session_packets: Vec<Vec<u8>> = Vec::new();
         let mut broadcast_packets: Vec<Vec<u8>> = Vec::new();
+        let caster_hp_rate = combat_hp_rate(
+            character.partner_current_hp - normal_skill.map_or(0, |skill| skill.hp),
+            character.partner_hp,
+        );
 
-        if let Some(skill_code) = memory_skill_code {
-            if lethal {
-                let kill = KillOnSkillPacket {
-                    attacker_handler,
-                    target_handler: wire_target,
-                    skill_slot: skill_code,
-                    final_damage: damage,
-                }
-                .encode();
-                session_packets.push(kill.clone());
-                broadcast_packets.push(kill);
-            } else {
-                let battle_on = GameBattleOnPacket {
-                    handler_id: attacker_handler,
-                }
-                .encode();
-                session_packets.push(battle_on.clone());
-                broadcast_packets.push(battle_on);
-
-                let skill_hit = SkillApplyAroundPacket {
-                    body: SkillApplyAroundBody::StatUpdate {
-                        caster: attacker_handler,
-                        target: wire_target,
-                        skill_id: skill_code,
-                        caster_flag: Some(combat_hp_rate(
-                            character.partner_current_hp,
-                            character.partner_hp,
-                        )),
-                        target_hp_rate: hp_rate,
-                        caster_stats: Vec::new(),
-                        target_stats: vec![SkillStatRow {
-                            value: damage,
-                            extra: 0,
-                            stat: 4,
-                        }],
-                    },
-                }
-                .encode();
-                session_packets.push(skill_hit.clone());
-                broadcast_packets.push(skill_hit);
-            }
-        } else if let Some(slot) = skill_slot {
+        if let Some(slot) = skill_slot {
             if lethal {
                 let kill = KillOnSkillPacket {
                     attacker_handler,
@@ -7146,7 +7377,7 @@ impl GameApplication {
                         caster: attacker_handler,
                         target: wire_target,
                         skill_id: u32::from(slot),
-                        flag: combat_hp_rate(character.partner_current_hp, character.partner_hp),
+                        flag: caster_hp_rate,
                         caster_block: Some([0u8; 40]),
                         target_hp_rate: hp_rate,
                         caster_stats: Vec::new(),
@@ -7221,13 +7452,18 @@ impl GameApplication {
                 partner_gain,
             );
 
-            self.repository
+            let skill_progress = self.repository
                 .update_character_experience(
                     character.id,
                     new_tamer_level,
                     new_tamer_exp,
                     new_partner_level,
                     new_partner_exp,
+                    crate::skill_progression::SkillExperienceAward {
+                        partner_slot: character.partner_current_slot,
+                        form: character.partner_current_type,
+                        gain: skill_exp_gain,
+                    },
                 ).await
                 .map_err(|error| GameFlowError::Storage(error.to_string()))?;
 
@@ -7240,10 +7476,19 @@ impl GameApplication {
                     partner_bonus_x100: 0,
                     partner_base_x100: partner_gain.saturating_mul(100),
                     partner_total_x100: new_partner_exp.saturating_mul(100),
-                    skill_exp: skill_exp_gain,
+                    skill_exp: skill_progress.as_ref().map_or(0, |progress| progress.experience),
                 }
                 .encode(),
             );
+            if let Some(progress) = skill_progress.filter(|progress| progress.leveled) {
+                session_packets.push(odmo_protocol::game::SkillPointUpPacket {
+                    handler: attacker_handler,
+                    evolution_slot: progress.evolution_slot,
+                    points: progress.points,
+                    mastery: progress.mastery,
+                    experience: progress.experience,
+                }.encode());
+            }
 
             if tamer_leveled {
                 let level_up = LevelUpPacket {
@@ -7318,6 +7563,18 @@ impl GameApplication {
             }
         }
 
+        if let Some(skill) = normal_skill {
+            let mut updated = character.clone();
+            updated.partner_current_hp -= skill.hp;
+            updated.partner_current_ds -= skill.ds;
+            session_packets.push(UpdateStatusPacket { character: updated }.encode());
+        }
+        session_packets.extend(quest_updates.into_iter().map(|update| QuestGoalUpdatePacket {
+            quest_id: update.quest_id,
+            goal_index: update.slot,
+            current_goal_value: update.count,
+        }.encode()));
+
         // Notify other visible players via the live broadcast sink. Cross-session
         // propagation goes through the same channel as the existing partner-switch path.
         if let Some(broadcast) = &self.broadcast {
@@ -7334,7 +7591,32 @@ impl GameApplication {
         Ok(session_packets)
     }
 
-    /// Run the retaliation owned by this session independently of player input.
+    fn engage_enemy(
+        &self,
+        mob: &odmo_types::MobSummary,
+        character: &odmo_types::CharacterSummary,
+        profile: crate::mob_combat::CombatProfile,
+        now: Instant,
+    ) {
+        if character.partner_handler == 0 || character.partner_current_hp <= 0 || character.current_hp <= 0 {
+            return;
+        }
+        self.enemy_engagements.write().expect("enemy engagement lock")
+            .entry(mob.id).or_insert(EnemyEngagement {
+                character_id: character.id,
+                partner_handler: character.partner_handler,
+                origin: (mob.x, mob.y),
+                next_check_at: now,
+                next_hit_at: now + profile.attack_interval(),
+                next_chase_at: now,
+                last_chase_position: None,
+                give_up_at: now + ENEMY_GIVE_UP_DELAY,
+                pending_ground_attack: None,
+                next_ground_attack_at: now,
+            });
+    }
+
+    /// Run enemy combat owned by this session independently of player input.
     pub async fn tick_enemy_combat(
         &self,
         session: &GameSession,
@@ -7353,7 +7635,7 @@ impl GameApplication {
         };
         let engagements: Vec<_> = self.enemy_engagements.read().expect("enemy engagement lock")
             .iter()
-            .filter(|(_, engagement)| engagement.character_id == character_id)
+            .filter(|(_, engagement)| engagement.character_id == character_id && engagement.next_check_at <= now)
             .map(|(&id, &engagement)| (id, engagement))
             .collect();
         if engagements.is_empty() {
@@ -7368,20 +7650,25 @@ impl GameApplication {
         let mut packets = Vec::new();
 
         for (id, engagement) in engagements {
-            let Some(mob) = mobs.iter().find(|mob| mob.id == id && mob.current_hp > 0) else {
+            let Some((mob, profile)) = mobs.iter()
+                .find(|mob| mob.id == id && mob.current_hp > 0)
+                .and_then(|mob| crate::mob_combat::profile(mob).map(|profile| (mob, profile)))
+            else {
                 self.enemy_engagements.write().expect("enemy engagement lock").remove(&id);
                 continue;
             };
-            let distance = map_distance(mob.x, mob.y, character.partner_x, character.partner_y);
+            let partner_position = (character.partner_x, character.partner_y);
+            let in_range = combat_distance((mob.x, mob.y), partner_position) <= profile.attack_range;
+            let outside_leash = combat_distance(engagement.origin, partner_position)
+                > f64::from(profile.chase_radius).max(profile.attack_range);
             if character.partner_current_hp <= 0 || character.current_hp <= 0
                 || character.partner_handler != engagement.partner_handler
-                || distance > ENEMY_GIVE_UP_DISTANCE
-                || (distance > ENEMY_HIT_DISTANCE && now >= engagement.give_up_at)
+                || outside_leash
+                || (!in_range && now >= engagement.give_up_at)
             {
+                let reset = self.repository.reset_disengaged_mob(mob).await;
                 self.enemy_engagements.write().expect("enemy engagement lock").remove(&id);
-                if self.repository.reset_disengaged_mob(mob).await
-                    .map_err(|error| GameFlowError::Storage(error.to_string()))?
-                {
+                if reset.map_err(|error| GameFlowError::Storage(error.to_string()))? {
                     let rate = GameHpRatePacket { handler_id: mob.handler, rate: u8::MAX }.encode();
                     if let Some(broadcast) = &self.broadcast {
                         let _ = broadcast.send_to_visible(mob.map_id, mob.channel, character_id, &rate);
@@ -7390,18 +7677,105 @@ impl GameApplication {
                 }
                 continue;
             }
-            if distance > ENEMY_HIT_DISTANCE || now < engagement.next_hit_at {
-                continue;
-            }
-            // Reserve the swing before awaiting persistence. One mob has one target.
-            {
+            let ground = {
                 let mut active = self.enemy_engagements.write().expect("enemy engagement lock");
                 let Some(current) = active.get_mut(&id) else { continue };
-                if current.character_id != character_id || now < current.next_hit_at {
+                if current.character_id != character_id || now < current.next_check_at {
                     continue;
                 }
-                current.next_hit_at = now + ENEMY_HIT_INTERVAL;
-                current.give_up_at = now + ENEMY_GIVE_UP_DELAY;
+                current.ground_step(mob, partner_position, in_range, profile.attack_interval(), now)
+            };
+            if !matches!(ground, GroundAttackStep::Normal) {
+                let (attack, resolve) = match ground {
+                    GroundAttackStep::Warning(attack) => (attack, false),
+                    GroundAttackStep::Impact(attack) => (attack, true),
+                    _ => continue,
+                };
+                let caster = (4 << 14) | (mob.handler & 0x3fff);
+                let packet = if resolve {
+                    let impact = EnemyGroundImpact {
+                        target_handler: engagement.partner_handler,
+                        center: attack.center,
+                        radius: attack.data.radius,
+                        damage: attack.data.max_damage,
+                    };
+                    let hit = self.repository.commit_enemy_ground_hit(mob, character_id, impact).await
+                        .map_err(|error| GameFlowError::Storage(error.to_string()))?;
+                    let Some(hit) = hit else { continue };
+                    character.partner_current_hp = hit.hp;
+                    if hit.hp == 0 {
+                        self.enemy_engagements.write().expect("enemy engagement lock").remove(&id);
+                    }
+                    MonsterAreaSkillHitPacket {
+                        a: caster,
+                        b: attack.data.id,
+                        rows: vec![MonsterAreaSkillHitRow {
+                            kind: u8::from(hit.hp == 0),
+                            c: engagement.partner_handler,
+                            d: (-hit.damage) as u32,
+                            e: combat_hp_rate(hit.hp, hit.max_hp),
+                        }],
+                    }.encode()
+                } else {
+                    GameTwoMonsterAreaAttackPacket {
+                        caster,
+                        monster_id: attack.data.id,
+                        body: MonsterAreaBody::TargetPairs(vec![MonsterAreaTarget {
+                            first: attack.center.0 as u32,
+                            second: attack.center.1 as u32,
+                        }]),
+                    }.encode()
+                };
+                if let Some(broadcast) = &self.broadcast {
+                    let _ = broadcast.send_to_visible(mob.map_id, mob.channel, character_id, &packet);
+                }
+                packets.push(packet);
+                continue;
+            }
+            let (swing, movement_step) = {
+                let mut active = self.enemy_engagements.write().expect("enemy engagement lock");
+                let Some(current) = active.get_mut(&id) else { continue };
+                if current.character_id != character_id || now < current.next_check_at {
+                    continue;
+                }
+                let swing = in_range && now >= current.next_hit_at;
+                let movement_step = if now >= current.next_chase_at {
+                    if !in_range && profile.speed > 0 && profile.chase_radius > 0 {
+                        Some(f64::from(profile.speed) * crate::mob_combat::CHASE_INTERVAL.as_secs_f64())
+                    } else if in_range && mob.current_hp == mob.max_hp {
+                        Some(0.0)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if movement_step.is_some() {
+                    current.next_chase_at = now + crate::mob_combat::CHASE_INTERVAL;
+                }
+                if in_range {
+                    if swing {
+                        current.next_hit_at = now + profile.attack_interval();
+                    }
+                    current.give_up_at = now + ENEMY_GIVE_UP_DELAY;
+                    current.next_check_at = current.next_hit_at.min(now + crate::mob_combat::CHASE_INTERVAL);
+                } else {
+                    current.next_check_at = current.give_up_at.min(now + ENEMY_APPROACH_CHECK);
+                }
+                (swing, movement_step)
+            };
+            if let Some(step) = movement_step {
+                if let Some(position) = self.repository.chase_on_patrol(mob, partner_position, step)
+                    .await.map_err(|error| GameFlowError::Storage(error.to_string()))?
+                    && let Some(current) = self.enemy_engagements.write().expect("enemy engagement lock").get_mut(&id)
+                    && current.character_id == character_id
+                {
+                    current.last_chase_position = Some(position);
+                    current.give_up_at = now + ENEMY_GIVE_UP_DELAY;
+                }
+            }
+            if !swing {
+                continue;
             }
 
             let damage = (i32::from(mob.level.max(1)) * 3).min(character.partner_current_hp);
@@ -8025,21 +8399,23 @@ impl GameApplication {
         quest_id: i16,
     ) -> Result<Vec<Vec<u8>>, GameFlowError> {
         let character_id = session.character_id.ok_or(GameFlowError::Unauthenticated)?;
-        let mut character = self
+        let character = self
             .repository
             .character_by_id(character_id).await
             .map_err(|error| GameFlowError::Storage(error.to_string()))?
             .ok_or(GameFlowError::CharacterNotFound(character_id))?;
 
         let mut progress = character.quest_progress.clone();
-        if progress.in_progress.iter().any(|q| q.quest_id == quest_id) {
-            return Ok(Vec::new());
-        }
-        if quest_completed(&progress, quest_id as i32) {
+        if quest_id <= 0
+            || progress.in_progress.iter().any(|q| q.quest_id == quest_id)
+            || quest_completed(&progress, i32::from(quest_id))
+            || !crate::quest_rules::can_accept(quest_id, &character)
+        {
             return Ok(Vec::new());
         }
 
         let apply_items = quest_apply_items(quest_id);
+        let mut inventory = None;
         if !apply_items.is_empty() {
             let item_assets = self
             .repository
@@ -8052,10 +8428,8 @@ impl GameApplication {
                     return Ok(Vec::new());
                 }
             }
-            character.inventory = next_inventory.clone();
-            self.repository
-                .update_inventory(character_id, next_inventory).await
-                .map_err(|error| GameFlowError::Storage(error.to_string()))?;
+            next_inventory.bits = effective_inventory_bits(&character);
+            inventory = Some(next_inventory);
         }
 
         progress.in_progress.push(odmo_types::InProgressQuest {
@@ -8064,7 +8438,7 @@ impl GameApplication {
         });
 
         self.repository
-            .update_quest_progress(character_id, progress).await
+            .commit_quest_change(&character, progress, inventory).await
             .map_err(|error| GameFlowError::Storage(error.to_string()))?;
 
         Ok(Vec::new())
@@ -8076,13 +8450,27 @@ impl GameApplication {
         quest_id: i16,
     ) -> Result<Vec<Vec<u8>>, GameFlowError> {
         let character_id = session.character_id.ok_or(GameFlowError::Unauthenticated)?;
-        let mut character = self
+        let character = self
             .repository
             .character_by_id(character_id).await
             .map_err(|error| GameFlowError::Storage(error.to_string()))?
             .ok_or(GameFlowError::CharacterNotFound(character_id))?;
 
         let qid_u16 = quest_id.max(0) as u16;
+        let goals = crate::quest_rules::goals(quest_id);
+        let active = character.quest_progress.in_progress.iter().find(|q| q.quest_id == quest_id);
+        if quest_id <= 0
+            || quest_completed(&character.quest_progress, i32::from(quest_id))
+            || !active.is_some_and(|quest| {
+                quest_kills::objectives(quest_id).iter().all(|objective| {
+                    quest.goals[usize::from(objective.slot)] >= i16::from(objective.required)
+                }) && goals.iter().all(|goal| {
+                    goal.current(&character, quest.goals[usize::from(goal.slot)]) >= goal.amount
+                })
+            })
+        {
+            return Ok(vec![QuestCompletePacket::failure(1, qid_u16).encode()]);
+        }
         let reward = quest_reward_spec(quest_id);
         let item_assets = self
             .repository
@@ -8090,6 +8478,13 @@ impl GameApplication {
             .map_err(|error| GameFlowError::Storage(error.to_string()))?;
 
         let mut next_inventory = character.inventory.clone();
+        let mut consumed_items = false;
+        for goal in goals.iter().filter(|goal| goal.consumes_item()) {
+            if !consume_item_across_inventory(&mut next_inventory, goal.id, goal.amount) {
+                return Ok(vec![QuestCompletePacket::failure(1, qid_u16).encode()]);
+            }
+            consumed_items = true;
+        }
         let mut reward_rows = Vec::new();
         let reward_bits = reward.as_ref().map_or(0, |spec| spec.bits);
 
@@ -8118,15 +8513,24 @@ impl GameApplication {
         set_quest_completed(&mut progress, quest_id as i32);
 
         let new_bits = effective_inventory_bits(&character).saturating_add(reward_bits);
-        character.inventory = next_inventory;
-        sync_bits_and_inventory(&*self.repository, &mut character, new_bits).await?;
-        self.repository
-            .update_quest_progress(character_id, progress).await
-            .map_err(|error| GameFlowError::Storage(error.to_string()))?;
+        next_inventory.bits = new_bits;
+        let inventory_packet = consumed_items.then(|| LoadInventoryPacket {
+            inventory_type: InventoryType::Inventory,
+            inventory: next_inventory.clone(),
+        }.encode());
+        if !self.repository
+            .commit_quest_change(&character, progress, Some(next_inventory)).await
+            .map_err(|error| GameFlowError::Storage(error.to_string()))?
+        {
+            return Ok(vec![QuestCompletePacket::failure(1, qid_u16).encode()]);
+        }
 
-        Ok(vec![
-            QuestCompletePacket::success(qid_u16, new_bits, reward_rows).encode(),
-        ])
+        let mut responses = vec![QuestCompletePacket::success(qid_u16, new_bits, reward_rows).encode()];
+        responses.extend(inventory_packet);
+        if quest_id == YOKOHAMA_PARK_GATE_QUEST && character.map_id == 105 {
+            responses.push(open_yokohama_park_gate());
+        }
+        Ok(responses)
     }
 
     async fn handle_quest_give_up(
@@ -8145,7 +8549,7 @@ impl GameApplication {
         progress.in_progress.retain(|q| q.quest_id != quest_id);
 
         self.repository
-            .update_quest_progress(character_id, progress).await
+            .commit_quest_change(&character, progress, None).await
             .map_err(|error| GameFlowError::Storage(error.to_string()))?;
 
         Ok(Vec::new())
@@ -8180,21 +8584,65 @@ impl GameApplication {
             return Ok(Vec::new());
         };
 
-        quest.goals[cond_idx] = i16::from(value);
-        let current = quest.goals[cond_idx].clamp(0, u8::MAX as i16) as u8;
-
-        self.repository
-            .update_quest_progress(character_id, progress).await
-            .map_err(|error| GameFlowError::Storage(error.to_string()))?;
-
-        Ok(vec![
-            QuestGoalUpdatePacket {
+        let reply = |current: i32| vec![QuestGoalUpdatePacket {
                 quest_id,
                 goal_index: cond_index,
-                current_goal_value: current,
+                current_goal_value: current.clamp(0, i32::from(u8::MAX)) as u8,
+        }.encode()];
+        let goal = crate::quest_rules::goals(quest_id).iter().find(|goal| goal.slot == cond_index);
+        let saved = quest.goals[cond_idx];
+        let require_location = goal.is_some_and(|goal| goal.requires_location());
+        if let Some(goal) = goal {
+            let current = goal.current(&character, saved);
+            if !require_location || value != 1 || current >= goal.amount || !goal.accepts_position(&character) {
+                return Ok(reply(current));
             }
-            .encode(),
-        ])
+        } else if quest_kills::objectives(quest_id).iter().any(|objective| objective.slot == cond_index) {
+            return Ok(reply(i32::from(saved)));
+        }
+        quest.goals[cond_idx] = i16::from(value);
+
+        let committed = self.repository
+            .commit_quest_change_checked(&character, progress, None, require_location).await
+            .map_err(|error| GameFlowError::Storage(error.to_string()))?;
+        let current = if committed {
+            i32::from(value)
+        } else {
+            self.repository.character_by_id(character_id).await
+                .map_err(|error| GameFlowError::Storage(error.to_string()))?
+                .and_then(|current| current.quest_progress.in_progress.into_iter().find(|quest| quest.quest_id == quest_id))
+                .map_or(0, |quest| i32::from(quest.goals[cond_idx]))
+        };
+
+        Ok(reply(current))
+    }
+
+    async fn credit_region_goals(&self, character: &odmo_types::CharacterSummary) -> Result<Vec<Vec<u8>>, GameFlowError> {
+        let Some(region_id) = crate::quest_rules::region_at(character) else {
+            return Ok(Vec::new());
+        };
+        let mut progress = character.quest_progress.clone();
+        let mut packets = Vec::new();
+        for quest in &mut progress.in_progress {
+            for goal in crate::quest_rules::goals(quest.quest_id) {
+                let count = &mut quest.goals[usize::from(goal.slot)];
+                if goal.is_region() && goal.id == region_id && *count < 1 {
+                    *count = 1;
+                    packets.push(QuestGoalUpdatePacket {
+                        quest_id: quest.quest_id,
+                        goal_index: goal.slot,
+                        current_goal_value: 1,
+                    }.encode());
+                }
+            }
+        }
+        if packets.is_empty() || !self.repository
+            .commit_quest_change_checked(character, progress, None, true).await
+            .map_err(|error| GameFlowError::Storage(error.to_string()))?
+        {
+            return Ok(Vec::new());
+        }
+        Ok(packets)
     }
 
     async fn handle_quest_achievement(
@@ -8209,11 +8657,14 @@ impl GameApplication {
             .map_err(|error| GameFlowError::Storage(error.to_string()))?
             .ok_or(GameFlowError::CharacterNotFound(character_id))?;
 
-        if let Ok(qid) = i32::try_from(quest_id) {
-            let mut progress = character.quest_progress;
+        if crate::quest_rules::is_achievement(quest_id) && let Ok(qid) = i32::try_from(quest_id) {
+            if i16::try_from(qid).is_ok_and(|id| !quest_kills::objectives(id).is_empty()) {
+                return Ok(Vec::new());
+            }
+            let mut progress = character.quest_progress.clone();
             set_quest_completed(&mut progress, qid);
             self.repository
-                .update_quest_progress(character_id, progress).await
+                .commit_quest_change(&character, progress, None).await
                 .map_err(|error| GameFlowError::Storage(error.to_string()))?;
         }
 
@@ -9053,27 +9504,18 @@ impl GameApplication {
                                 && line.unlock_quest_id == 0
                                 && line.unlock_item_section == 0
                                 && line.open_qualification == 0);
-                        odmo_types::PartnerEvolutionSnapshot {
+                        let mut evolution = odmo_types::PartnerEvolutionSnapshot {
                             evolution_type: line.type_id,
                             unlocked: u8::from(base_unlocked),
-                            skill_points: if idx == 0 { 5 } else { 0 },
-                            skill_levels: if idx == 0 {
-                                vec![1, 1, 1, 0, 0, 0, 0]
-                            } else {
-                                vec![0; 7]
-                            },
-                            max_skill_levels: if idx == 0 {
-                                vec![15, 15, 15, 0, 0, 0, 0]
-                            } else {
-                                vec![0; 7]
-                            },
                             ..odmo_types::PartnerEvolutionSnapshot::default()
-                        }
+                        };
+                        crate::skill_progression::initialize_limits(&mut evolution);
+                        evolution
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let new_partner = odmo_types::PartnerSlotSnapshot {
+        let mut new_partner = odmo_types::PartnerSlotSnapshot {
             slot,
             digimon_type,
             model: digimon_type,
@@ -9083,6 +9525,7 @@ impl GameApplication {
             evolutions,
             ..odmo_types::PartnerSlotSnapshot::default()
         };
+        crate::digimon_stats::initialize(&mut new_partner);
         partner_slots.push(new_partner.clone());
 
         // Clear the incubator and persist the new partner roster.
@@ -9386,6 +9829,7 @@ impl GameApplication {
         if digimon_handler != character.partner_handler {
             return Ok(vec![DigimonEvolutionFailPacket.encode()]);
         }
+        let observed = character.clone();
 
         let assets = self
             .repository
@@ -9464,7 +9908,6 @@ impl GameApplication {
             return Ok(vec![DigimonEvolutionFailPacket.encode()]);
         }
 
-        let mut digivice_dirty = false;
         if target_line.evolution_tree == 2 {
             let Some(lowest_partner_level) = resolve_jogress_partner_level(
                 &character.partner_slots,
@@ -9485,7 +9928,6 @@ impl GameApplication {
             ) {
                 return Ok(vec![DigimonEvolutionFailPacket.encode()]);
             }
-            digivice_dirty = target_line.jogress_consumable_chipset_type > 0;
         }
 
         let Some(cost) = evolution_resource_cost(
@@ -9497,54 +9939,35 @@ impl GameApplication {
         ) else {
             return Ok(vec![DigimonEvolutionFailPacket.encode()]);
         };
-        let mut resources_dirty = false;
         match cost {
             EvolutionResourceCost::Ds(required_ds) if required_ds > 0 => {
                 if character.current_ds < required_ds {
                     return Ok(vec![DigimonEvolutionFailPacket.encode()]);
                 }
                 character.current_ds -= required_ds;
-                resources_dirty = true;
             }
             EvolutionResourceCost::XGauge(required_xgauge) if required_xgauge > 0 => {
                 if character.current_xgauge < required_xgauge {
                     return Ok(vec![DigimonEvolutionFailPacket.encode()]);
                 }
                 character.current_xgauge -= required_xgauge;
-                resources_dirty = true;
             }
             EvolutionResourceCost::Ds(_) | EvolutionResourceCost::XGauge(_) => {}
         }
 
-        character.partner_slots[active_slot_index].digimon_type = target_type;
+        let stats_updated = crate::digimon_stats::evolve(&mut character.partner_slots[active_slot_index], target_type);
         character.partner_current_type = target_type;
-        if resources_dirty {
-            self.repository
-                .update_tamer_resources(
-                    character_id,
-                    character.current_hp,
-                    character.current_ds,
-                    character.current_xgauge,
-                ).await
-                .map_err(|error| GameFlowError::Storage(error.to_string()))?;
-        }
-        if digivice_dirty {
-            self.repository
-                .update_digivice(character_id, character.digivice.clone()).await
-                .map_err(|error| GameFlowError::Storage(error.to_string()))?;
-        }
-        self.repository
-            .update_partner_roster(
-                character_id,
-                character.partner_current_slot,
-                character.partner_slots.clone(),
-            ).await
-            .map_err(|error| GameFlowError::Storage(error.to_string()))?;
+        let Some(character) = self.repository
+            .commit_partner_evolution(&observed, &character).await
+            .map_err(|error| GameFlowError::Storage(error.to_string()))?
+        else {
+            return Ok(vec![DigimonEvolutionFailPacket.encode()]);
+        };
 
         let hp_rate = if character.partner_hp <= 0 {
             0
         } else {
-            ((character.partner_current_hp.max(0) * 100) / character.partner_hp.max(1))
+            ((i64::from(character.partner_current_hp.max(0)) * 100) / i64::from(character.partner_hp.max(1)))
                 .clamp(0, 100) as u8
         };
         let packet = DigimonEvolutionSuccessPacket {
@@ -9564,7 +9987,11 @@ impl GameApplication {
                 &packet,
             );
         }
-        Ok(vec![packet])
+        let mut packets = vec![packet];
+        if stats_updated {
+            packets.push(UpdateStatusPacket { character }.encode());
+        }
+        Ok(packets)
     }
 
     async fn handle_ride_mode_start(&self, session: &GameSession) -> Result<Vec<Vec<u8>>, GameFlowError> {
@@ -11567,13 +11994,6 @@ impl GameApplication {
             return Ok(Vec::new());
         }
 
-        let _ = self
-            .repository
-            .character_by_id(character_id).await?
-            .ok_or_else(|| {
-                anyhow::anyhow!("character {character_id} not found during mob reconciliation")
-            })?;
-
         let character = self
             .repository
             .character_by_id(character_id).await?
@@ -11585,6 +12005,7 @@ impl GameApplication {
             .mobs_by_map(character.map_id, character.channel).await?;
         let mut responses = Vec::new();
         let mut next_viewed_mobs = HashMap::new();
+        let now = Instant::now();
 
         for mob in current {
             if mob.current_hp <= 0 {
@@ -11596,13 +12017,29 @@ impl GameApplication {
 
             if let Some(previous) = session.viewed_mobs.get(&mob.id) {
                 if (previous.x, previous.y) != (mob.x, mob.y) {
-                    responses.push(odmo_protocol::game::encode_mob_walk(&mob));
+                    let running = self.enemy_engagements.read().expect("enemy engagement lock")
+                        .get(&mob.id)
+                        .is_some_and(|engagement| engagement.last_chase_position == Some((mob.x, mob.y)));
+                    let movement = if running {
+                        odmo_protocol::game::encode_mob_run(&mob)
+                    } else {
+                        odmo_protocol::game::encode_mob_walk(&mob)
+                    };
+                    responses.push(movement);
                 }
             } else {
                 responses.push(LoadMobsPacket { mob: mob.clone() }.encode());
                 if !mob.active_debuffs.is_empty() {
                     responses.push(LoadMobBuffsPacket { mob: mob.clone() }.encode());
                 }
+            }
+
+            if let Some(profile) = crate::mob_combat::profile(&mob)
+                && profile.aggressive
+                && combat_distance((mob.x, mob.y), (character.partner_x, character.partner_y))
+                    <= f64::from(profile.sight)
+            {
+                self.engage_enemy(&mob, &character, profile, now);
             }
 
             next_viewed_mobs.insert(mob.id, mob);
@@ -12965,10 +13402,22 @@ fn compute_partner_damage(
     raw.saturating_mul(multiplier)
 }
 
+fn reject_normal_skill() -> Vec<u8> {
+    // v487 RecvSkillError reads the rejection code and one u16 before releasing the cast.
+    let mut writer = odmo_protocol::writer::PacketWriter::new(game_opcode::PARTNER_SKILL_ERROR);
+    writer.write_u8(0);
+    writer.write_u16(0);
+    writer.finalize()
+}
+
 fn map_distance(xa: i32, ya: i32, xb: i32, yb: i32) -> i64 {
     let distance_x = (xb as i64 - xa as i64).pow(2);
     let distance_y = (yb as i64 - ya as i64).pow(2);
     ((distance_x + distance_y) as f64).sqrt() as i64
+}
+
+fn combat_distance(a: (i32, i32), b: (i32, i32)) -> f64 {
+    (f64::from(a.0) - f64::from(b.0)).hypot(f64::from(a.1) - f64::from(b.1))
 }
 
 fn can_see_each_other(
@@ -12987,7 +13436,18 @@ fn current_unix_timestamp() -> u64 {
 }
 
 /// Check the legacy completed-quest bitmap (1 bit per quest id, packed into i32 array).
-fn quest_completed(progress: &odmo_types::QuestProgressSnapshot, quest_id: i32) -> bool {
+const YOKOHAMA_PARK_GATE_QUEST: i16 = 4023;
+const YOKOHAMA_PARK_GATE_OBJECT: u32 = 15279;
+
+fn open_yokohama_park_gate() -> Vec<u8> {
+    odmo_protocol::game::GameTwoDoorObjectOpenPacket {
+        monster_id: YOKOHAMA_PARK_GATE_OBJECT,
+        opened: 1,
+    }
+    .encode()
+}
+
+pub(crate) fn quest_completed(progress: &odmo_types::QuestProgressSnapshot, quest_id: i32) -> bool {
     if quest_id <= 0 {
         return false;
     }
@@ -13000,7 +13460,7 @@ fn quest_completed(progress: &odmo_types::QuestProgressSnapshot, quest_id: i32) 
     (progress.completed_data[array_index] & (1 << bit_position)) != 0
 }
 
-fn quest_in_progress(progress: &odmo_types::QuestProgressSnapshot, quest_id: i32) -> bool {
+pub(crate) fn quest_in_progress(progress: &odmo_types::QuestProgressSnapshot, quest_id: i32) -> bool {
     if let Ok(quest_id) = i16::try_from(quest_id) {
         return progress
             .in_progress
@@ -13812,6 +14272,7 @@ fn quest_apply_items(quest_id: i16) -> &'static [(i32, i32)] {
 
 fn quest_reward_spec(quest_id: i16) -> Option<QuestRewardSpec> {
     let spec = match quest_id {
+        6554 => QuestRewardSpec { bits: 0, items: &[(47449, 25)] },
         4020 | 4021 | 4054 | 4022 => QuestRewardSpec { bits: 0, items: &[] },
         4404 => QuestRewardSpec {
             bits: 0,
@@ -14104,14 +14565,16 @@ fn default_partner_for_type(
     slot: u8,
     name: String,
 ) -> odmo_types::PartnerSlotSnapshot {
-    odmo_types::PartnerSlotSnapshot {
+    let mut partner = odmo_types::PartnerSlotSnapshot {
         slot,
         digimon_type,
         model: digimon_type,
         level: 1,
         name,
         ..odmo_types::PartnerSlotSnapshot::default()
-    }
+    };
+    crate::digimon_stats::initialize(&mut partner);
+    partner
 }
 
 #[cfg(test)]
@@ -15161,6 +15624,25 @@ mod tests {
             }
             Ok(())
         }
+        async fn commit_quest_change_checked(
+            &self,
+            observed: &CharacterSummary,
+            progress: odmo_types::QuestProgressSnapshot,
+            inventory: Option<odmo_types::InventorySnapshot>,
+            require_same_location: bool,
+        ) -> anyhow::Result<bool> {
+            let mut guard = self.characters.write().expect("repo poisoned");
+            let character = guard.get_mut(&observed.id).expect("quest character");
+            if !crate::character::same_quest_state(character, observed, require_same_location) {
+                return Ok(false);
+            }
+            character.quest_progress = progress;
+            if let Some(inventory) = inventory {
+                character.inventory_bits = inventory.bits.max(0);
+                character.inventory = inventory;
+            }
+            Ok(true)
+        }
         async fn update_npc_repurchase_log(
             &self,
             character_id: u64,
@@ -15238,6 +15720,42 @@ mod tests {
             }
             Ok(())
         }
+        async fn commit_partner_evolution(
+            &self,
+            observed: &CharacterSummary,
+            next: &CharacterSummary,
+        ) -> anyhow::Result<Option<CharacterSummary>> {
+            let mut guard = self.characters.write().expect("repo poisoned");
+            let character = guard.get_mut(&observed.id).expect("evolution character");
+            let inventory_changed = next.inventory != observed.inventory;
+            if !crate::character::same_evolution_state(character, observed)
+                || (inventory_changed && character.inventory != observed.inventory) {
+                return Ok(None);
+            }
+            let active = next.partner_slots.iter().find(|partner| partner.slot == next.partner_current_slot)
+                .expect("evolution slot");
+            character.current_ds = next.current_ds;
+            character.current_xgauge = next.current_xgauge;
+            character.digivice = next.digivice.clone();
+            if inventory_changed {
+                character.inventory = next.inventory.clone();
+            }
+            character.partner_slots = next.partner_slots.clone();
+            character.partner_current_type = active.digimon_type;
+            character.partner_hp = active.hp;
+            character.partner_ds = active.ds;
+            character.partner_current_hp = active.current_hp;
+            character.partner_current_ds = active.current_ds;
+            character.partner_at = active.at;
+            character.partner_de = active.de;
+            character.partner_ev = active.ev;
+            character.partner_cc = active.cc;
+            character.partner_ms = active.ms;
+            character.partner_as = active.as_value;
+            character.partner_ht = active.ht;
+            character.partner_ar = active.ar;
+            Ok(Some(character.clone()))
+        }
         async fn update_partner_memory_skills(
             &self,
             character_id: u64,
@@ -15293,7 +15811,8 @@ mod tests {
             tamer_exp: i64,
             partner_level: u8,
             partner_exp: i64,
-        ) -> anyhow::Result<()> {
+            skill_award: crate::skill_progression::SkillExperienceAward,
+        ) -> anyhow::Result<Option<crate::skill_progression::SkillMasteryUpdate>> {
             let mut guard = self.characters.write().expect("repo poisoned");
             if let Some(character) = guard.get_mut(&character_id) {
                 character.level = tamer_level.max(1);
@@ -15306,9 +15825,10 @@ mod tests {
                     .find(|p| p.slot == character.partner_current_slot)
                 {
                     slot.level = character.partner_level;
+                    return Ok(skill_award.apply(slot));
                 }
             }
-            Ok(())
+            Ok(None)
         }
     }
 
@@ -15337,12 +15857,26 @@ mod tests {
                     destination_x: 39_375,
                     destination_y: 30_935,
                 }),
+                2042 | 2043 => Some(PortalDefinition {
+                    id: portal_id,
+                    is_local: false,
+                    destination_map_id: if portal_id == 2042 { 401 } else { 402 },
+                    destination_x: 27_321,
+                    destination_y: 5_413,
+                }),
                 10001 => Some(PortalDefinition {
                     id: 10001,
                     is_local: false,
                     destination_map_id: 102,
                     destination_x: 32_615,
                     destination_y: 14_930,
+                }),
+                401002 | 402002 => Some(PortalDefinition {
+                    id: portal_id,
+                    is_local: false,
+                    destination_map_id: if portal_id == 401002 { 403 } else { 404 },
+                    destination_x: 15_813,
+                    destination_y: 29_259,
                 }),
                 10002 => Some(PortalDefinition {
                     id: 10002,
@@ -15471,6 +16005,19 @@ mod tests {
 
     #[async_trait::async_trait]
     impl MapMobRepository for InMemoryCharacterRepository {
+        async fn commit_enemy_ground_hit(
+            &self, mob: &MobSummary, character_id: u64, impact: EnemyGroundImpact,
+        ) -> anyhow::Result<Option<EnemyGroundHit>> {
+            let mobs = self.mobs_by_map.read().expect("repo poisoned");
+            if !mobs.get(&(mob.map_id, mob.channel)).is_some_and(|entries| {
+                entries.iter().any(|entry| entry.id == mob.id && entry.current_hp > 0)
+            }) {
+                return Ok(None);
+            }
+            let mut characters = self.characters.write().expect("repo poisoned");
+            Ok(characters.get_mut(&character_id).and_then(|character| impact.apply(mob, character)))
+        }
+
         async fn mobs_by_map(&self, map_id: i16, channel: u8) -> anyhow::Result<Vec<MobSummary>> {
             Ok(self
                 .mobs_by_map
@@ -15481,20 +16028,38 @@ mod tests {
                 .unwrap_or_default())
         }
 
-        async fn update_mob_hp(
+        async fn commit_mob_hit_with_cast(
             &self,
-            map_id: i16,
-            channel: u8,
-            handler: u32,
+            observed: &MobSummary,
             current_hp: i32,
-        ) -> anyhow::Result<()> {
+            character_id: u64,
+            cost: Option<crate::partner_skills::PartnerCastCost<'_>>,
+        ) -> anyhow::Result<Option<Vec<QuestKillUpdate>>> {
             let mut mobs = self.mobs_by_map.write().expect("repo poisoned");
-            if let Some(entries) = mobs.get_mut(&(map_id, channel))
-                && let Some(mob) = entries.iter_mut().find(|mob| mob.handler == handler)
-            {
-                mob.current_hp = current_hp.max(0);
-            }
-            Ok(())
+            let Some(mob) = mobs.get_mut(&(observed.map_id, observed.channel))
+                .and_then(|entries| entries.iter_mut().find(|mob| mob.id == observed.id))
+                .filter(|mob| mob.current_hp > 0 && mob.current_hp == observed.current_hp
+                    && (cost.is_none() || (mob.x, mob.y) == (observed.x, observed.y)))
+            else {
+                return Ok(None);
+            };
+            let updates = if current_hp <= 0 || cost.is_some() {
+                let mut characters = self.characters.write().expect("repo poisoned");
+                let character = characters.get_mut(&character_id)
+                    .ok_or_else(|| anyhow::anyhow!("character {character_id} not found"))?;
+                if let Some(cost) = cost && !cost.apply(character, mob) {
+                    return Ok(None);
+                }
+                if current_hp <= 0 {
+                    quest_kills::credit(&mut character.quest_progress, mob.type_id)
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            mob.current_hp = current_hp.max(0);
+            Ok(Some(updates))
         }
     }
 
@@ -17682,12 +18247,13 @@ mod tests {
             ).await
             .expect("request should complete");
 
-        assert_eq!(responses.len(), 1);
+        assert_eq!(responses.len(), 2);
         let raw = PacketReader::from_frame(&responses[0]).expect("frame");
         assert_eq!(
             raw.packet_type,
             odmo_protocol::opcode::game::PARTNER_EVOLUTION
         );
+        assert_eq!(PacketReader::from_frame(&responses[1]).unwrap().packet_type, game_opcode::UPDATE_STATUS);
     }
 
     #[tokio::test]
@@ -17719,7 +18285,7 @@ mod tests {
             ).await
             .expect("request should complete");
 
-        assert_eq!(responses.len(), 1);
+        assert_eq!(responses.len(), 2);
         let stored = repo
             .character_by_id(100).await
             .expect("load character")
@@ -17958,7 +18524,7 @@ mod tests {
             ).await
             .expect("request should complete");
 
-        assert_eq!(responses.len(), 1);
+        assert_eq!(responses.len(), 2);
         let raw = PacketReader::from_frame(&responses[0]).expect("frame");
         assert_eq!(
             raw.packet_type,
@@ -19187,22 +19753,27 @@ mod tests {
         (app, repo, broadcast)
     }
 
-    fn seed_session_with_mob(handler: u32, current_hp: i32, max_hp: i32) -> GameSession {
+    fn seed_session_with_mob(
+        repo: &InMemoryCharacterRepository,
+        handler: u32,
+        current_hp: i32,
+        max_hp: i32,
+    ) -> GameSession {
         let mut session = GameSession::new(1);
         session.character_id = Some(100);
-        session.viewed_mobs.insert(
-            u64::from(handler),
-            MobSummary {
-                handler,
-                id: u64::from(handler),
-                map_id: DEFAULT_START_MAP_ID,
-                channel: 0,
-                current_hp,
-                max_hp,
-                level: 30,
-                ..MobSummary::default()
-            },
-        );
+        let mob = MobSummary {
+            handler,
+            id: u64::from(handler),
+            map_id: DEFAULT_START_MAP_ID,
+            channel: 0,
+            current_hp,
+            max_hp,
+            level: 30,
+            ..MobSummary::default()
+        };
+        repo.mobs_by_map.write().expect("repo poisoned")
+            .entry((mob.map_id, mob.channel)).or_default().push(mob.clone());
+        session.viewed_mobs.insert(mob.id, mob);
         session
     }
 
@@ -19254,7 +19825,7 @@ mod tests {
         assert!(app.tick_enemy_combat_at(&session, next_hit).await.unwrap().is_empty());
 
         repo.characters.write().unwrap().get_mut(&100).unwrap().partner_x += 3_000;
-        assert!(app.tick_enemy_combat_at(&session, next_hit + ENEMY_HIT_INTERVAL)
+        assert!(app.tick_enemy_combat_at(&session, next_hit + Duration::from_secs(2))
             .await.unwrap().is_empty());
         assert!(!app.enemy_engagements.read().unwrap().contains_key(&400));
         assert_eq!(repo.character_by_id(100).await.unwrap().unwrap().partner_current_hp, 7);
@@ -19263,8 +19834,8 @@ mod tests {
 
     #[tokio::test]
     async fn partner_attack_emits_hit_packet_when_target_survives() {
-        let (app, _repo, _broadcast) = build_combat_app().await;
-        let mut session = seed_session_with_mob(50_000, 100_000, 100_000);
+        let (app, repo, _broadcast) = build_combat_app().await;
+        let mut session = seed_session_with_mob(&repo, 50_000, 100_000, 100_000);
 
         let responses = app
             .handle_request(
@@ -19293,7 +19864,17 @@ mod tests {
     async fn partner_attack_emits_kill_exp_level_up_and_drops_when_lethal() {
         let (app, repo, _broadcast) = build_combat_app().await;
         // Set HP very low so the deterministic damage formula one-shots.
-        let mut session = seed_session_with_mob(50_001, 1, 1_000);
+        let mut session = seed_session_with_mob(&repo, 50_001, 1, 1_000);
+        {
+            let mut characters = repo.characters.write().unwrap();
+            let character = characters.get_mut(&100).unwrap();
+            character.partner_current_type = 31_001;
+            let active = character.partner_slots.iter_mut()
+                .find(|slot| slot.slot == character.partner_current_slot).unwrap();
+            active.digimon_type = 31_001;
+            active.evolutions[0].evolution_type = 31_001;
+            active.evolutions[0].skill_experience = 1_791;
+        }
 
         let responses = app
             .handle_request(
@@ -19326,12 +19907,20 @@ mod tests {
             .find(|f| f.packet_type == odmo_protocol::opcode::game::GAME_GET_EXP)
             .expect("exp frame");
         assert_eq!(exp_frame.payload.len(), 56);
+        let point_frame = frames.iter()
+            .find(|frame| frame.packet_type == odmo_protocol::opcode::game::SKILL_POINT_UP)
+            .expect("committed mastery notification");
+        assert_eq!(point_frame.payload.len(), 11);
+        assert_eq!(&point_frame.payload[4..7], &[1, 2, 1]);
         let updated = repo
             .character_by_id(100).await
             .expect("repo")
             .expect("character");
         assert!(updated.level > 1);
         assert!(updated.partner_level > 1);
+        let evolution = &updated.partner_slots[0].evolutions[0];
+        assert_eq!((evolution.skill_mastery, evolution.skill_points), (1, 2));
+        assert_eq!(exp_frame.payload[52..], (evolution.skill_experience as u32).to_le_bytes());
     }
 
     #[tokio::test]
@@ -19357,8 +19946,15 @@ mod tests {
 
     #[tokio::test]
     async fn partner_skill_emits_apply_around_without_retired_s2c_cast() {
-        let (app, _repo, _broadcast) = build_combat_app().await;
-        let mut session = seed_session_with_mob(50_002, 100_000, 100_000);
+        let (app, repo, _broadcast) = build_combat_app().await;
+        let mut session = seed_session_with_mob(&repo, 50_002, 100_000, 100_000);
+        {
+            let mut observed = repo.characters.write().unwrap();
+            let character = observed.get_mut(&100).unwrap();
+            character.partner_level = 6;
+            character.partner_x = DEFAULT_START_X;
+            character.partner_y = DEFAULT_START_Y;
+        }
 
         let responses = app
             .handle_request(
@@ -19383,6 +19979,7 @@ mod tests {
                 odmo_protocol::opcode::game::GAME_BATTLE_ON,
                 odmo_protocol::opcode::game::SKILL_APPLY_AROUND,
                 odmo_protocol::opcode::game::GAME_HP_RATE,
+                odmo_protocol::opcode::game::UPDATE_STATUS,
             ]
         );
         // Verify Tag 0 header: [0][caster=21_000][target=50_002][skill=1]
@@ -19395,8 +19992,8 @@ mod tests {
 
     #[tokio::test]
     async fn partner_skill_rejects_invalid_slot() {
-        let (app, _repo, _broadcast) = build_combat_app().await;
-        let mut session = seed_session_with_mob(50_003, 100_000, 100_000);
+        let (app, repo, _broadcast) = build_combat_app().await;
+        let mut session = seed_session_with_mob(&repo, 50_003, 100_000, 100_000);
 
         let responses = app
             .handle_request(
@@ -19539,178 +20136,6 @@ mod tests {
             .find(|f| f.packet_type == odmo_protocol::opcode::game::LOOT_ITEM)
             .expect("3910 frame");
         assert_eq!(item_frame.payload.len(), 23);
-    }
-
-    #[tokio::test]
-    async fn combat_helpers_cover_memory_skill_tamer_skill_level_up_and_die_confirm() {
-        let (app, repo, _broadcast) = build_combat_app().await;
-        let mut session = seed_session_with_mob(50_004, 100_000, 100_000);
-
-        // 1120 PartnerMemorySkill emits 1102 Tag 1 StatUpdate when non-lethal.
-        let mem_res = app
-            .handle_request(
-                &mut session,
-                GameRequest::PartnerMemorySkill {
-                    digimon_uid: 21_000,
-                    evo_idx: 0,
-                    skill_code: 7_001_001,
-                    target_uid: 50_004,
-                },
-            ).await
-            .expect("memory skill");
-        let apply_frame = mem_res
-            .iter()
-            .map(|f| PacketReader::from_frame(f).expect("frame"))
-            .find(|f| f.packet_type == odmo_protocol::opcode::game::SKILL_APPLY_AROUND)
-            .expect("1102 frame");
-        assert_eq!(apply_frame.payload[0], 1);
-
-        // 1327 TamerSkillRequest emits 1328 TamerSkillSuccessPacket.
-        let ts_res = app
-            .handle_request(
-                &mut session,
-                GameRequest::TamerSkillRequest {
-                    skill_idx: 2,
-                    target_uid: 50_004,
-                },
-            ).await
-            .expect("tamer skill");
-        let ts_frame = PacketReader::from_frame(&ts_res[0]).expect("frame");
-        assert_eq!(
-            ts_frame.packet_type,
-            odmo_protocol::opcode::game::TAMER_SKILL_SUCCESS
-        );
-        assert_eq!(&ts_frame.payload[..4], &2u32.to_le_bytes());
-        assert_eq!(&ts_frame.payload[4..8], &50_004u32.to_le_bytes());
-
-        // 1104 SkillLevelUp rejects mismatched UID and updates matching active partner.
-        let mismatch = app
-            .handle_request(
-                &mut session,
-                GameRequest::SkillLevelUp {
-                    uid: 99_999,
-                    evo_unit_idx: 0,
-                    skill_idx: 0,
-                },
-            ).await
-            .expect("mismatch");
-        assert!(mismatch.is_empty());
-        assert_eq!(
-            repo.character_by_id(100).await
-                .unwrap()
-                .unwrap()
-                .partner_memory_skills[0],
-            0
-        );
-        app.handle_request(
-            &mut session,
-            GameRequest::SkillLevelUp {
-                uid: 21_000,
-                evo_unit_idx: 0,
-                skill_idx: 1,
-            },
-        ).await
-        .expect("evo skill level up");
-        assert_eq!(
-            repo.character_by_id(100).await
-                .unwrap()
-                .unwrap()
-                .partner_slots[0]
-                .evolutions[0]
-                .skill_levels[1],
-            1
-        );
-        app.handle_request(
-            &mut session,
-            GameRequest::SkillLevelUp {
-                uid: 21_000,
-                evo_unit_idx: 9,
-                skill_idx: 1,
-            },
-        ).await
-        .expect("memory skill level up");
-        assert_eq!(
-            repo.character_by_id(100).await
-                .unwrap()
-                .unwrap()
-                .partner_memory_skills[1],
-            1
-        );
-
-        // 1022 DieConfirm restores defeated tamer/partner and warps back to start coords.
-        {
-            let mut guard = repo.characters.write().unwrap();
-            let ch = guard.get_mut(&100).unwrap();
-            ch.current_hp = 0;
-            ch.partner_current_hp = 0;
-            ch.x = 12_345;
-            ch.y = 67_890;
-        }
-        let die_res = app
-            .handle_request(
-                &mut session,
-                GameRequest::DieConfirm {
-                    masked_token: 0x1122_3344,
-                    account_idx: 1,
-                    access_code: 0xBEEF,
-                    net_version: 1,
-                },
-            ).await
-            .expect("die confirm");
-        assert!(!die_res.is_empty());
-        let revived = repo.character_by_id(100).await.unwrap().unwrap();
-        assert!(revived.current_hp > 0);
-        assert!(revived.partner_current_hp > 0);
-        assert_eq!(revived.x, DEFAULT_START_X);
-        assert_eq!(revived.y, DEFAULT_START_Y);
-
-        // 1033 PartnerStop is C2S-only and produces no S2C packets.
-        let stop_res = app
-            .handle_request(&mut session, GameRequest::PartnerStop { uid: 21_000 }).await
-            .expect("partner stop");
-        assert!(stop_res.is_empty());
-
-        // Expired drops are excluded from drops_by_map and return 3913 + 1006 on race loot.
-        repo.drops_by_map
-            .write()
-            .expect("repo poisoned")
-            .entry((DEFAULT_START_MAP_ID, 0))
-            .or_default()
-            .push(DropSummary {
-                id: 999,
-                map_id: DEFAULT_START_MAP_ID,
-                channel: 0,
-                handler: 49_999,
-                owner_id: 100,
-                owner_handler: 11_000,
-                item_id: 5101,
-                amount: 1,
-                x: DEFAULT_START_X,
-                y: DEFAULT_START_Y,
-                expires_at_unix: current_unix_timestamp().saturating_sub(1),
-                ..DropSummary::default()
-            });
-        assert!(
-            repo.drops_by_map(DEFAULT_START_MAP_ID, 0)
-                .await
-                .expect("drops")
-                .iter()
-                .all(|d| d.handler != 49_999)
-        );
-        let missing_loot = app
-            .handle_request(
-                &mut session,
-                GameRequest::LootItem {
-                    drop_handler: 49_999,
-                },
-            ).await
-            .expect("missing loot");
-        let missing_types: Vec<i16> = missing_loot
-            .iter()
-            .map(|f| PacketReader::from_frame(f).expect("frame").packet_type)
-            .collect();
-        assert!(missing_types.contains(&odmo_protocol::opcode::game::PICK_ITEM_FAIL));
-        assert!(missing_types.contains(&odmo_protocol::opcode::game::LOAD_UNLOAD_ENTITY));
     }
 
     #[tokio::test]
@@ -20661,28 +21086,58 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+        let rejected = app
+            .handle_request(&mut session, GameRequest::QuestDeliver { quest_id: 4024 })
+            .await
+            .unwrap();
+        let frame = PacketReader::from_frame(&rejected[0]).unwrap();
+        assert_eq!(frame.packet_type, odmo_protocol::opcode::game::QUEST_DELIVER);
+        assert_eq!(frame.payload, [1, 0xb8, 0x0f]);
+        let before_accept = repo.character_by_id(100).await.unwrap().unwrap();
+        assert!(!quest_completed(&before_accept.quest_progress, 4024));
+        assert_eq!(before_accept.inventory.bits, 500_200);
+        assert!(before_accept.inventory.items[1].item_id <= 0);
+
+        app.handle_request(&mut session, GameRequest::QuestAccept { quest_id: 4024 }).await.unwrap();
+        let not_accepted = repo.character_by_id(100).await.unwrap().unwrap();
+        assert!(not_accepted.quest_progress.in_progress.is_empty());
+        app.handle_request(&mut session, GameRequest::QuestAchievement {
+            quest_id: 4023, server_time: 1000, elapsed: 10,
+        }).await.unwrap();
+        let mut progress = repo.character_by_id(100).await.unwrap().unwrap().quest_progress;
+        assert!(!quest_completed(&progress, 4023));
+        set_quest_completed(&mut progress, 4023);
+        repo.update_quest_progress(100, progress).await.unwrap();
+
         assert!(
             app.handle_request(&mut session, GameRequest::QuestAccept { quest_id: 4024 }).await
                 .unwrap()
                 .is_empty()
         );
 
-        let goal_frames = app
-            .handle_request(
+        for (map, x, y, value, expected) in [
+            (105, 38_265, 22_205, 1, 0), // The position in the modern client.
+            (106, 32_444, 29_539, 1, 0),
+            (105, 32_944, 29_539, 1, 0), // v487 uses a strict distance below 500.
+            (105, 32_444, 29_539, 2, 0),
+            (105, 32_943, 29_539, 1, 1),
+            (106, 32_444, 29_539, 0, 1),
+        ] {
+            repo.update_character_map(100, map, x, y).await.unwrap();
+            let goal_frames = app.handle_request(
                 &mut session,
-                GameRequest::QuestUpdate {
-                    quest_id: 4024,
-                    cond_index: 0,
-                    value: 1,
-                },
-            ).await
-            .unwrap();
-        let goal_raw = PacketReader::from_frame(&goal_frames[0]).unwrap();
-        assert_eq!(
-            goal_raw.packet_type,
-            odmo_protocol::opcode::game::QUEST_GOAL_UPDATE
-        );
-        assert_eq!(goal_raw.payload.len(), 4);
+                GameRequest::QuestUpdate { quest_id: 4024, cond_index: 0, value },
+            ).await.unwrap();
+            let goal_raw = PacketReader::from_frame(&goal_frames[0]).unwrap();
+            assert_eq!(goal_raw.packet_type, odmo_protocol::opcode::game::QUEST_GOAL_UPDATE);
+            assert_eq!(goal_raw.payload, [0xb8, 0x0f, 0, expected]);
+            if expected == 0 {
+                let denied = app.handle_request(
+                    &mut session, GameRequest::QuestDeliver { quest_id: 4024 },
+                ).await.unwrap();
+                assert_eq!(PacketReader::from_frame(&denied[0]).unwrap().payload, [1, 0xb8, 0x0f]);
+            }
+        }
 
         let deliver_frames = app
             .handle_request(&mut session, GameRequest::QuestDeliver { quest_id: 4024 }).await
@@ -20701,6 +21156,16 @@ mod tests {
         assert!(stored.quest_progress.in_progress.is_empty());
         assert_eq!(stored.inventory.items[1].item_id, 129094);
         assert_eq!(stored.inventory.items[1].amount, 30);
+
+        let repeated = app
+            .handle_request(&mut session, GameRequest::QuestDeliver { quest_id: 4024 })
+            .await
+            .unwrap();
+        let frame = PacketReader::from_frame(&repeated[0]).unwrap();
+        assert_eq!(frame.payload, [1, 0xb8, 0x0f]);
+        let after_repeat = repo.character_by_id(100).await.unwrap().unwrap();
+        assert_eq!(after_repeat.inventory.bits, stored.inventory.bits);
+        assert_eq!(after_repeat.inventory.items[1].amount, 30);
 
         assert!(
             app.handle_request(

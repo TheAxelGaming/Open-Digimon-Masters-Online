@@ -67,10 +67,11 @@ async fn main() -> anyhow::Result<()> {
                 info!("accepted account connection from {address}");
 
                 let app = app.clone();
+                let discord_pool = backend.pg_repository().map(|pg| pg.pool().clone());
                 let mut session = session_factory.create();
 
                 tokio::spawn(async move {
-                    if let Err(error) = serve_client(socket, &app, &mut session).await {
+                    if let Err(error) = serve_client(socket, &app, &mut session, discord_pool.as_ref()).await {
                         error!("client session ended with error: {error:#}");
                     }
                 });
@@ -95,6 +96,7 @@ async fn serve_client(
     mut socket: TcpStream,
     app: &AccountApplication,
     session: &mut odmo_application::account::AccountSession,
+    discord_pool: Option<&sqlx::PgPool>,
 ) -> anyhow::Result<()> {
     // Send initial server handshake (opcode -1, 22-byte framed header).
     let mut initial_handshake = vec![0u8; 22];
@@ -135,18 +137,23 @@ async fn serve_client(
             }
         };
 
-        let request = match AccountRequest::try_from(raw) {
-            Ok(request) => {
-                info!("parsed account request: {request:?}");
-                request
-            }
-            Err(error) => {
-                warn!("unsupported account request: {error}");
-                continue;
-            }
-        };
+        let result = if raw.packet_type == 3399 {
+            redeem_discord_ticket(app, session, discord_pool, &raw.payload).await
+        } else {
+            let request = match AccountRequest::try_from(raw) {
+                Ok(request) => {
+                    info!("parsed account request");
+                    request
+                }
+                Err(error) => {
+                    warn!("unsupported account request: {error}");
+                    continue;
+                }
+            };
 
-        match app.handle_request(session, request).await {
+            app.handle_request(session, request).await
+        };
+        match result {
             Ok(responses) => {
                 for response in responses {
                     let modern = ensure_modern_frame(&response);
@@ -169,6 +176,37 @@ async fn serve_client(
     }
 
     Ok(())
+}
+
+async fn redeem_discord_ticket(
+    app: &AccountApplication,
+    session: &mut odmo_application::account::AccountSession,
+    pool: Option<&sqlx::PgPool>,
+    payload: &[u8],
+) -> Result<Vec<Vec<u8>>, AccountFlowError> {
+    let rejected = || AccountFlowError::Login(odmo_protocol::LoginResponse::IncorrectPassword);
+    if session.account_id.is_some()
+        || payload.len() != 64
+        || !payload.iter().all(u8::is_ascii_hexdigit)
+    {
+        return Err(rejected());
+    }
+    let pool = pool.ok_or_else(rejected)?;
+    let account_id = sqlx::query_scalar::<_, i64>(
+        "DELETE FROM odmo_discord.login_tickets
+         WHERE ticket_hash = sha256($1::bytea) AND expires_at > now()
+         RETURNING account_id",
+    )
+    .bind(payload)
+    .fetch_optional(pool)
+    .await
+    .map_err(|_| {
+        warn!("Discord ticket storage unavailable");
+        rejected()
+    })?
+    .and_then(|id| u64::try_from(id).ok())
+    .ok_or_else(rejected)?;
+    app.login_with_discord(session, account_id).await
 }
 
 fn ensure_modern_frame(frame: &[u8]) -> Vec<u8> {

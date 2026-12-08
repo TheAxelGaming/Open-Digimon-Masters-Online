@@ -404,6 +404,7 @@ pub mod game {
     pub const KILL_ON_HIT: i16 = 1020;
     pub const KILL_ON_SKILL: i16 = 1021;
     pub const PARTNER_SKILL_ERROR: i16 = 1105;
+    pub const SKILL_POINT_UP: i16 = 1105;
     pub const EVOLUTION: i16 = 1028;
     pub const PARTNER_EVOLUTION: i16 = 1028;
     pub const EVOLUTION_FAILURE: i16 = 1029;
